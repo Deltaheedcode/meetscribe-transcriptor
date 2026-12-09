@@ -383,19 +383,36 @@ function startTranscriptionJob({
   knownAttendees
 }) {
   const jobId = crypto.randomUUID();
-  const audioPath = path.join(AUDIO_DIR, `${jobId}.mp3`);
+  const rawExt = (path.extname(rawPath) || path.extname(originalFilename) || '.mp3').toLowerCase();
+  const directAudioExts = new Set(['.mp3', '.wav', '.m4a', '.ogg', '.flac', '.aac']);
+  const rawSize = fs.existsSync(rawPath) ? fs.statSync(rawPath).size : 0;
+  const canSkipFfmpeg = directAudioExts.has(rawExt) && rawSize > 0 && rawSize <= 180 * 1024 * 1024;
+
+  const audioExt = canSkipFfmpeg ? rawExt : '.mp3';
+  const audioPath = path.join(AUDIO_DIR, `${jobId}${audioExt}`);
+  const mimeMap = {
+    '.mp3': 'audio/mpeg',
+    '.wav': 'audio/wav',
+    '.m4a': 'audio/mp4',
+    '.ogg': 'audio/ogg',
+    '.flac': 'audio/flac',
+    '.aac': 'audio/aac'
+  };
   const platform = detectPlatform(originalFilename);
 
   const job = {
     id: jobId,
+    mode: 'cloud',
     status: 'processing',
-    stage: 'extracting_audio',
-    progress: 4,
-    detail: 'Extrayendo y optimizando pista de voz de la grabación...',
+    stage: canSkipFfmpeg ? 'uploading_api' : 'extracting_audio',
+    progress: canSkipFfmpeg ? 18 : 4,
+    detail: canSkipFfmpeg
+      ? 'Transmitiendo pista de voz directamente al motor de alta precisión...'
+      : 'Extrayendo y optimizando pista de voz de la grabación...',
     createdAtMs: Date.now(),
     rawPath,
     audioPath,
-    audioMime: 'audio/mpeg',
+    audioMime: mimeMap[audioExt] || 'audio/mpeg',
     rawUtterances: [],
     report: null,
     error: null
@@ -406,16 +423,24 @@ function startTranscriptionJob({
   // Ejecutar pipeline asíncrono sin bloquear HTTP
   (async () => {
     try {
-      // 1. Extraer audio mono 16kHz con FFmpeg y borrar el video pesado de inmediato
-      const mediaInfo = await extractAndNormalizeAudio(rawPath, audioPath, (pct) => {
-        job.stage = 'extracting_audio';
-        job.progress = Math.max(5, Math.min(20, 4 + Math.round(pct * 0.16)));
-        job.detail = `Extrayendo pista de audio con FFmpeg (${pct}%)...`;
-      });
-      safeUnlink(rawPath);
-      job.rawPath = null;
+      let extractedDuration = 0;
+      if (canSkipFfmpeg) {
+        // Mover archivo de audio directo en 0ms sin gastar CPU de Render en re-codificar!
+        fs.renameSync(rawPath, audioPath);
+        job.rawPath = null;
+      } else {
+        // Solo extraer con FFmpeg si subieron un contenedor de video crudo (.mp4 / .mkv / .mov)
+        const mediaInfo = await extractAndNormalizeAudio(rawPath, audioPath, (pct) => {
+          job.stage = 'extracting_audio';
+          job.progress = Math.max(5, Math.min(20, 4 + Math.round(pct * 0.16)));
+          job.detail = `Extrayendo pista de audio con FFmpeg (${pct}%)...`;
+        });
+        extractedDuration = Number(mediaInfo.durationSec) || 0;
+        safeUnlink(rawPath);
+        job.rawPath = null;
+      }
 
-      // 2. Diarización + Transcripción con el proveedor seleccionado
+      // 2. Diarización + Transcripción de alta precisión con Deepgram Nova-3 o AssemblyAI
       const bounds = parseSpeakerBounds(expectedSpeakers);
       const sttOptions = {
         language: language || 'es',
@@ -452,7 +477,7 @@ function startTranscriptionJob({
 
       const finalDuration = Math.max(
         Number(sttResult.durationSec) || 0,
-        Number(mediaInfo.durationSec) || 0
+        extractedDuration
       );
 
       job.rawUtterances = sttResult.utterances;

@@ -1,5 +1,21 @@
 const fs = require('node:fs');
 const https = require('node:https');
+const path = require('node:path');
+
+function detectMimeType(filePath = '') {
+  const ext = path.extname(filePath).toLowerCase();
+  const map = {
+    '.mp3': 'audio/mpeg',
+    '.wav': 'audio/wav',
+    '.m4a': 'audio/mp4',
+    '.mp4': 'video/mp4',
+    '.webm': 'audio/webm',
+    '.ogg': 'audio/ogg',
+    '.flac': 'audio/flac',
+    '.aac': 'audio/aac'
+  };
+  return map[ext] || 'application/octet-stream';
+}
 
 /**
  * Petición JSON ligera con node:https sin límites de timeout cortos.
@@ -336,7 +352,7 @@ async function transcribeWithDeepgram(audioPath, apiKey, options = {}, onStage) 
       audioPath,
       {
         Authorization: `Token ${apiKey}`,
-        'Content-Type': 'audio/mpeg'
+        'Content-Type': detectMimeType(audioPath)
       },
       (pct) => {
         notify(

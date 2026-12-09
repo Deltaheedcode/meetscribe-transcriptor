@@ -108,12 +108,42 @@
   // CONFIGURACIÓN DEL MOTOR (POR DEFECTO 100% INTEGRADO Y SIN API KEY)
   // =========================================================================
   function getStoredCreds() {
-    const provider = localStorage.getItem('srdelta_provider') || 'integrated';
+    const provider = localStorage.getItem('srdelta_engine_mode') || 'auto';
     const apiKey = localStorage.getItem('srdelta_api_key') || '';
-    if (provider !== 'integrated' && !apiKey && !state.serverHasCloudKey) {
-      return { provider: 'integrated', apiKey: '' };
-    }
     return { provider, apiKey };
+  }
+
+  function encodeWav16kMono(samples) {
+    const numSamples = samples.length;
+    const dataBytes = numSamples * 2;
+    const buf = new ArrayBuffer(44 + dataBytes);
+    const view = new DataView(buf);
+    const writeStr = (off, str) => {
+      for (let i = 0; i < str.length; i++) view.setUint8(off + i, str.charCodeAt(i));
+    };
+
+    writeStr(0, 'RIFF');
+    view.setUint32(4, 36 + dataBytes, true);
+    writeStr(8, 'WAVE');
+    writeStr(12, 'fmt ');
+    view.setUint32(16, 16, true);
+    view.setUint16(20, 1, true); // PCM
+    view.setUint16(22, 1, true); // Mono
+    view.setUint32(24, TARGET_SAMPLE_RATE, true);
+    view.setUint32(28, TARGET_SAMPLE_RATE * 2, true);
+    view.setUint16(32, 2, true);
+    view.setUint16(34, 16, true);
+    writeStr(36, 'data');
+    view.setUint32(40, dataBytes, true);
+
+    let offset = 44;
+    for (let i = 0; i < numSamples; i++) {
+      const s = Math.max(-1, Math.min(1, samples[i]));
+      view.setInt16(offset, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+      offset += 2;
+    }
+
+    return new Blob([buf], { type: 'audio/wav' });
   }
 
   async function checkServerHealth() {
@@ -137,11 +167,11 @@
     const txt = el('apiStatusText');
     dot.className = 'status-dot ok';
 
-    if (local.provider !== 'integrated' && local.apiKey) {
-      txt.textContent = `Motor Cloud: ${local.provider === 'deepgram' ? 'Deepgram' : 'AssemblyAI'}`;
+    if ((local.provider === 'deepgram' || local.provider === 'assemblyai') && local.apiKey) {
+      txt.textContent = `Motor Activo: ${local.provider === 'deepgram' ? 'Deepgram Nova-3' : 'AssemblyAI'}`;
     } else if (state.serverHasCloudKey && local.provider !== 'integrated') {
-      const label = state.serverProvider === 'deepgram' ? 'Deepgram' : 'AssemblyAI';
-      txt.textContent = `Motor Cloud: ${label}`;
+      const label = state.serverProvider === 'deepgram' ? 'Deepgram Nova-3' : 'AssemblyAI';
+      txt.textContent = `Motor Activo: ${label} (Alta Precisión)`;
     } else {
       txt.textContent = 'Motor IA Integrado Listo';
     }
@@ -149,13 +179,13 @@
 
   function syncModalVisibility() {
     const val = el('modalSelectProvider').value;
-    const isCloud = val !== 'integrated';
-    el('cloudKeyGroup').classList.toggle('hidden', !isCloud);
-    el('integratedReadyHint').classList.toggle('hidden', isCloud);
+    const needsCustomKey = val === 'deepgram' || val === 'assemblyai';
+    el('cloudKeyGroup').classList.toggle('hidden', !needsCustomKey);
+    el('integratedReadyHint').classList.toggle('hidden', needsCustomKey);
   }
 
   function openSettingsModal() {
-    const rawProvider = localStorage.getItem('srdelta_provider') || 'integrated';
+    const rawProvider = localStorage.getItem('srdelta_engine_mode') || 'auto';
     const rawKey = localStorage.getItem('srdelta_api_key') || '';
     el('modalSelectProvider').value = rawProvider;
     el('modalInputApiKey').value = rawKey;
@@ -164,7 +194,8 @@
     const hint = el('serverEnvHint');
     if (state.serverHasCloudKey) {
       hint.classList.remove('hidden');
-      hint.textContent = `El servidor también cuenta con llave Cloud (${state.serverProvider}).`;
+      const label = state.serverProvider === 'deepgram' ? 'Deepgram Nova-3' : 'AssemblyAI';
+      hint.textContent = `✓ El servidor ya tiene preconfigurado ${label} de alta precisión.`;
     } else {
       hint.classList.add('hidden');
     }
@@ -176,10 +207,10 @@
     const provider = el('modalSelectProvider').value;
     const key = el('modalInputApiKey').value.trim();
 
-    localStorage.setItem('srdelta_provider', provider);
+    localStorage.setItem('srdelta_engine_mode', provider);
     localStorage.setItem('srdelta_api_key', key);
 
-    if (provider !== 'integrated' && key) {
+    if ((provider === 'deepgram' || provider === 'assemblyai') && key) {
       try {
         await fetch('/api/config', {
           method: 'POST',
@@ -519,7 +550,10 @@
     if (!file) return;
 
     const creds = getStoredCreds();
-    const useCloud = creds.provider !== 'integrated' && (creds.apiKey || state.serverHasCloudKey);
+    const hasCustomCloud =
+      (creds.provider === 'deepgram' || creds.provider === 'assemblyai') && Boolean(creds.apiKey);
+    const useCloud =
+      creds.provider !== 'integrated' && (hasCustomCloud || state.serverHasCloudKey);
 
     const title = el('inputTitle').value.trim();
     const language = el('selectLanguage').value || 'es';
@@ -574,21 +608,51 @@
       }
     }
 
-    // RUTA CLOUD O RESPALDO FFMPEG SERVIDOR PARA ARCHIVOS >360MB / CÓDECS ESPECIALES
+    // RUTA CLOUD DE ALTA PRECISIÓN (DEEPGRAM NOVA-3 / ASSEMBLYAI) O RESPALDO FFMPEG
     try {
+      let uploadBlob = file;
+      let uploadFilename = file.name;
+
+      // Si el usuario subió un VIDEO pesado (.mp4/.webm/.mkv/.mov), extraer solo el audio mono 16kHz localmente
+      // en 2 segundos para no subir cientos de MB de video ni esperar a FFmpeg en el 0.1 CPU de Render!
+      const isVideoOrHeavyWav =
+        file.type.startsWith('video/') ||
+        /\.(mp4|mkv|webm|mov|avi)$/i.test(file.name) ||
+        (/\.wav$/i.test(file.name) && file.size > 40 * 1024 * 1024);
+
+      if (useCloud && isVideoOrHeavyWav && file.size <= MAX_DIRECT_DECODE_BYTES) {
+        try {
+          updatePipelineUI({
+            stage: 'extracting_audio',
+            progress: 7,
+            detail: 'Extrayendo pista de voz ligera desde el video en tu equipo (2s)...'
+          });
+          const mono16k = await decodeFileDirectlyTo16kMono(file);
+          const wavBlob = encodeWav16kMono(mono16k);
+          if (wavBlob.size < file.size * 0.92) {
+            uploadBlob = wavBlob;
+            uploadFilename = file.name.replace(/\.[^/.]+$/, '') + '.wav';
+          }
+        } catch {
+          // Si el navegador no pudo extraer el audio de ese contenedor, sube el archivo original a FFmpeg del servidor
+          uploadBlob = file;
+          uploadFilename = file.name;
+        }
+      }
+
       const uploadId = `up_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
-      const totalChunks = Math.max(1, Math.ceil(file.size / CHUNK_SIZE));
+      const totalChunks = Math.max(1, Math.ceil(uploadBlob.size / CHUNK_SIZE));
 
       for (let i = 0; i < totalChunks; i++) {
         const start = i * CHUNK_SIZE;
-        const end = Math.min(file.size, start + CHUNK_SIZE);
-        const blobSlice = file.slice(start, end);
+        const end = Math.min(uploadBlob.size, start + CHUNK_SIZE);
+        const blobSlice = uploadBlob.slice(start, end);
 
         const uploadPct = Math.round(((i + 1) / totalChunks) * 100);
         updatePipelineUI({
           stage: 'uploading',
-          progress: Math.max(2, Math.round(uploadPct * 0.1)),
-          detail: `Subiendo grabación (${uploadPct}% • fragmento ${i + 1} de ${totalChunks})...`
+          progress: Math.max(8, Math.round(uploadPct * 0.18)),
+          detail: `Enviando pista de voz (${uploadPct}% • bloque ${i + 1} de ${totalChunks})...`
         });
 
         const chunkRes = await fetchWithRetry('/api/upload/chunk', {
@@ -598,7 +662,7 @@
             'x-upload-id': uploadId,
             'x-chunk-index': String(i),
             'x-total-chunks': String(totalChunks),
-            'x-file-name': encodeURIComponent(file.name)
+            'x-file-name': encodeURIComponent(uploadFilename)
           },
           body: blobSlice
         });
@@ -609,19 +673,21 @@
         }
       }
 
+      const cloudPref = hasCustomCloud ? creds.provider : 'auto';
+
       const completeRes = await fetchWithRetry('/api/upload/complete', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           uploadId,
-          filename: file.name,
-          title,
+          filename: uploadFilename,
+          title: title || file.name.replace(/\.[^/.]+$/, '').replace(/[_-]+/g, ' ').trim(),
           language,
-          provider: useCloud ? creds.provider : 'integrated',
+          provider: useCloud ? cloudPref : 'integrated',
           expectedSpeakers,
           knownAttendees,
-          customApiKey: useCloud ? creds.apiKey : '',
-          customProvider: useCloud ? creds.provider : ''
+          customApiKey: hasCustomCloud ? creds.apiKey : '',
+          customProvider: hasCustomCloud ? creds.provider : ''
         })
       });
 

@@ -21,8 +21,8 @@ if (env.backends?.onnx?.wasm) {
 
 const SAMPLE_RATE = 16000;
 const PYANNOTE_MODEL_ID = 'onnx-community/pyannote-segmentation-3.0';
-const WHISPER_TURBO_ID = 'onnx-community/whisper-tiny';
-const WHISPER_PRECISION_ID = 'onnx-community/whisper-base';
+const WHISPER_TURBO_ID = 'onnx-community/whisper-base';
+const WHISPER_PRECISION_ID = 'onnx-community/whisper-small';
 
 let cachedDiarizer = null;
 const cachedTranscribers = new Map();
