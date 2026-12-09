@@ -1,0 +1,455 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>MeetScribe — Transcriptor Integral de Teams y Google Meet a PDF</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- BARRA LATERAL ESTILO TURBOSCRIBE -->
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-icon">
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/>
+            <path d="M19 10v2a7 7 0 0 1-14 0v-2"/>
+            <line x1="12" x2="12" y1="19" y2="22"/>
+          </svg>
+        </div>
+        <div>
+          <div class="brand-title">MeetScribe</div>
+          <div class="brand-sub">Teams &amp; Meet → PDF</div>
+        </div>
+      </div>
+
+      <button id="btnNewRecording" class="btn-sidebar-primary">
+        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4">
+          <line x1="12" y1="5" x2="12" y2="19"></line>
+          <line x1="5" y1="12" x2="19" y2="12"></line>
+        </svg>
+        Subir Grabación
+      </button>
+
+      <button id="btnRunDemoSidebar" class="btn-sidebar-secondary">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <polygon points="5 3 19 12 5 21 5 3"></polygon>
+        </svg>
+        Probar Reunión Demo
+      </button>
+
+      <div class="sidebar-section-label">GRABACIONES RECIENTES</div>
+      <div id="historyList" class="history-list">
+        <div class="history-empty">Aún no has procesado grabaciones en esta sesión.</div>
+      </div>
+
+      <div class="sidebar-footer">
+        <div class="capacity-badge">
+          <span class="dot-green"></span>
+          Soporta hasta 1+ hora (MP4, WebM, MP3, WAV, M4A)
+        </div>
+      </div>
+    </aside>
+
+    <!-- ÁREA PRINCIPAL -->
+    <div class="main-wrapper">
+      <!-- TOPBAR -->
+      <header class="topbar">
+        <div class="platform-pills">
+          <span class="pill-teams">Microsoft Teams</span>
+          <span class="pill-meet">Google Meet</span>
+          <span class="pill-feature">Diarización por Voz + Color por Asistente + Auto-PDF</span>
+        </div>
+        <div class="topbar-actions">
+          <button id="btnOpenSettings" class="btn-api-status" title="Configurar proveedor de transcripción">
+            <span id="apiStatusDot" class="status-dot warn"></span>
+            <span id="apiStatusText">Configurar API Key</span>
+          </button>
+        </div>
+      </header>
+
+      <main class="main-content">
+        <!-- ================================================================ -->
+        <!-- VISTA 1: SUBIR Y CONFIGURAR GRABACIÓN (ESTILO TURBOSCRIBE)        -->
+        <!-- ================================================================ -->
+        <section id="viewUpload" class="view-section active">
+          <div class="hero-header">
+            <h1>Transcripción Integral de Reuniones a PDF</h1>
+            <p>
+              Sube tu grabación de <strong>Microsoft Teams</strong> o <strong>Google Meet</strong> (hasta 1 hora o más).
+              Extraemos automáticamente cada asistente con un <strong>color único</strong>, qué dijo, en qué <strong>minuto exacto</strong> lo dijo y descargamos el <strong>PDF integral</strong> al terminar.
+            </p>
+          </div>
+
+          <div class="upload-grid">
+            <!-- Zona Drag & Drop -->
+            <div class="card upload-card">
+              <div id="dropZone" class="drop-zone" tabindex="0">
+                <input
+                  type="file"
+                  id="fileInput"
+                  accept="video/*,audio/*,.mp4,.webm,.mkv,.mov,.m4a,.mp3,.wav,.ogg,.aac,.flac"
+                  hidden
+                />
+                <div class="drop-icon-circle">
+                  <svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+                    <polyline points="17 8 12 3 7 8"/>
+                    <line x1="12" x2="12" y1="3" y2="15"/>
+                  </svg>
+                </div>
+                <h3>Arrastra aquí tu grabación de Teams o Meet</h3>
+                <p>o haz clic para seleccionar un archivo desde tu equipo</p>
+                <div class="formats-hint">
+                  MP4 • WebM • MKV • MOV • M4A • MP3 • WAV • OGG (Grabaciones de hasta 1 hora+)
+                </div>
+              </div>
+
+              <!-- Vista previa del archivo seleccionado -->
+              <div id="selectedFileBox" class="selected-file-box hidden">
+                <div class="file-info-left">
+                  <div class="file-badge-icon">AV</div>
+                  <div>
+                    <div id="selectedFileName" class="file-name">reunion.mp4</div>
+                    <div class="file-meta-row">
+                      <span id="selectedFileSize">0 MB</span>
+                      <span>•</span>
+                      <span id="selectedFileDuration">Detectando duración...</span>
+                      <span>•</span>
+                      <span id="selectedFilePlatform" class="file-platform-tag">Teams / Meet</span>
+                    </div>
+                  </div>
+                </div>
+                <button id="btnClearFile" class="btn-icon-ghost" title="Cambiar archivo">✕</button>
+              </div>
+
+              <!-- Opciones de Transcripción -->
+              <div class="form-grid">
+                <div class="form-group full-width">
+                  <label for="inputTitle">Título de la reunión (para encabezado del PDF)</label>
+                  <input
+                    type="text"
+                    id="inputTitle"
+                    placeholder="Ej. Comité Semanal de Proyecto - Microsoft Teams"
+                  />
+                </div>
+
+                <div class="form-group">
+                  <label for="selectLanguage">Idioma hablado</label>
+                  <select id="selectLanguage">
+                    <option value="es" selected>Español (Recomendado)</option>
+                    <option value="auto">Detección Automática (Multilingüe)</option>
+                    <option value="en">Inglés (English)</option>
+                    <option value="pt">Portugués (Português)</option>
+                  </select>
+                </div>
+
+                <div class="form-group">
+                  <label for="selectSpeakers">Asistentes estimados</label>
+                  <select id="selectSpeakers">
+                    <option value="" selected>Detección Automática</option>
+                    <option value="2">2 asistentes</option>
+                    <option value="3-5">3 a 5 asistentes</option>
+                    <option value="6+">6 o más asistentes</option>
+                  </select>
+                </div>
+
+                <div class="form-group full-width">
+                  <label for="inputKnownAttendees">
+                    Nombres de asistentes conocidos <span class="optional-tag">(Opcional)</span>
+                  </label>
+                  <input
+                    type="text"
+                    id="inputKnownAttendees"
+                    placeholder="Ej. Laura Méndez, Carlos Ruiz, Sofía Gómez (también se detectan por voz)"
+                  />
+                </div>
+              </div>
+
+              <label class="checkbox-row">
+                <input type="checkbox" id="chkAutoPdf" checked />
+                <span>
+                  <strong>Exportar y descargar PDF integral automáticamente</strong> en cuanto finalice la transcripción
+                </span>
+              </label>
+
+              <div id="uploadErrorBox" class="alert-error hidden"></div>
+
+              <div class="action-row">
+                <button id="btnStartTranscribe" class="btn-primary-large" disabled>
+                  <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+                    <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/>
+                    <path d="M19 10v2a7 7 0 0 1-14 0v-2"/>
+                  </svg>
+                  Transcribir Grabación y Exportar PDF
+                </button>
+                <button id="btnRunDemoHero" type="button" class="btn-outline-large">
+                  Ver Demo con PDF Automático
+                </button>
+              </div>
+            </div>
+
+            <!-- Panel explicativo lateral -->
+            <div class="card features-card">
+              <h4>¿Qué incluye el procesamiento integral?</h4>
+              <ul class="feature-steps">
+                <li>
+                  <span class="step-num">1</span>
+                  <div>
+                    <strong>Optimización de grabaciones de 1 hora</strong>
+                    <p>Carga fragmentada segura y extracción de pista de voz mono 16kHz para procesar videos pesados de Teams y Meet sin cortes.</p>
+                  </div>
+                </li>
+                <li>
+                  <span class="step-num">2</span>
+                  <div>
+                    <strong>Extracción de asistentes + Código de color</strong>
+                    <p>Identifica cuántas personas hablaron, detecta nombres mencionados, asigna un color único a cada asistente y calcula su % de participación.</p>
+                  </div>
+                </li>
+                <li>
+                  <span class="step-num">3</span>
+                  <div>
+                    <strong>Diálogo íntegro minuto a minuto</strong>
+                    <p>Cada intervención registra quién habló, su etiqueta de color y el minuto exacto <code>[MM:SS]</code> sincronizado con el reproductor.</p>
+                  </div>
+                </li>
+                <li>
+                  <span class="step-num">4</span>
+                  <div>
+                    <strong>Exportación automática a PDF</strong>
+                    <p>Descarga inmediata de un documento PDF ejecutivo con tabla coloreada de asistentes, resumen por bloques de minutos, acuerdos y transcripción completa.</p>
+                  </div>
+                </li>
+              </ul>
+            </div>
+          </div>
+        </section>
+
+        <!-- ================================================================ -->
+        <!-- VISTA 2: PROGRESO EN TIEMPO REAL                                  -->
+        <!-- ================================================================ -->
+        <section id="viewProcessing" class="view-section">
+          <div class="card processing-card">
+            <div class="spinner-ring"></div>
+            <h2 id="procTitle">Procesando grabación de reunión...</h2>
+            <p id="procDetail" class="proc-detail">Preparando carga fragmentada...</p>
+
+            <div class="progress-bar-track">
+              <div id="procBarFill" class="progress-bar-fill" style="width: 5%"></div>
+            </div>
+            <div class="progress-stats-row">
+              <span id="procPercent">5%</span>
+              <span id="procElapsed">Tiempo transcurrido: 00:00</span>
+            </div>
+
+            <div class="pipeline-steps">
+              <div id="stepUpload" class="pipe-step active">1. Subida segura</div>
+              <div id="stepAudio" class="pipe-step">2. Extracción FFmpeg</div>
+              <div id="stepDiarize" class="pipe-step">3. Diarización de voces</div>
+              <div id="stepPdf" class="pipe-step">4. Reporte y Auto-PDF</div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ================================================================ -->
+        <!-- VISTA 3: VISOR INTERACTIVO TURBOSCRIBE + ASISTENTES + PDF         -->
+        <!-- ================================================================ -->
+        <section id="viewResult" class="view-section">
+          <!-- Banner confirmación auto-PDF -->
+          <div id="autoPdfBanner" class="pdf-toast-banner">
+            <div class="pdf-toast-left">
+              <span class="check-circle">✓</span>
+              <div>
+                <strong>¡Transcripción integral finalizada!</strong>
+                <span id="autoPdfBannerMsg">El reporte PDF con colores por asistente se ha generado y descargado automáticamente.</span>
+              </div>
+            </div>
+            <div class="export-buttons">
+              <button id="btnDownloadPdf" class="btn-pdf-download">
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+                  <polyline points="7 10 12 15 17 10"/>
+                  <line x1="12" x2="12" y1="15" y2="3"/>
+                </svg>
+                Descargar PDF Integral
+              </button>
+              <button id="btnExportTxt" class="btn-export-alt" title="Descargar en Texto Plano">TXT</button>
+              <button id="btnExportSrt" class="btn-export-alt" title="Descargar Subtítulos SRT">SRT</button>
+            </div>
+          </div>
+
+          <!-- Cabecera de metadatos de la reunión -->
+          <div class="card result-header-card">
+            <div class="result-title-row">
+              <div>
+                <div class="result-badges-row">
+                  <span id="resPlatformBadge" class="badge-platform">Microsoft Teams</span>
+                  <span id="resLanguageBadge" class="badge-meta">ES</span>
+                  <span id="resProviderBadge" class="badge-meta">Motor IA</span>
+                </div>
+                <h2 id="resMeetingTitle" class="result-meeting-title">Título de la Reunión</h2>
+              </div>
+              <button id="btnEditTitle" class="btn-small-outline">Renombrar título</button>
+            </div>
+
+            <div class="kpi-strip">
+              <div class="kpi-box">
+                <span class="kpi-label">Duración Total</span>
+                <strong id="kpiDuration">00:00</strong>
+              </div>
+              <div class="kpi-box">
+                <span class="kpi-label">Asistentes Detectados</span>
+                <strong id="kpiAttendees">0</strong>
+              </div>
+              <div class="kpi-box">
+                <span class="kpi-label">Intervenciones</span>
+                <strong id="kpiInterventions">0</strong>
+              </div>
+              <div class="kpi-box">
+                <span class="kpi-label">Palabras Transcritas</span>
+                <strong id="kpiWords">0</strong>
+              </div>
+            </div>
+
+            <!-- Reproductor de audio sincronizado con cada minuto -->
+            <div class="audio-player-bar">
+              <audio id="meetingAudio" controls preload="metadata"></audio>
+              <div class="speed-controls">
+                <span>Velocidad:</span>
+                <button class="speed-btn active" data-rate="1">1x</button>
+                <button class="speed-btn" data-rate="1.25">1.25x</button>
+                <button class="speed-btn" data-rate="1.5">1.5x</button>
+                <button class="speed-btn" data-rate="2">2x</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Panel de Asistentes con Colores Asignados -->
+          <div class="card attendees-section-card">
+            <div class="section-head-flex">
+              <div>
+                <h3>Asistentes Extraídos y Código de Colores</h3>
+                <p class="section-sub">Haz clic en el nombre o color de cualquier asistente para personalizarlo (el PDF se actualiza al instante) o filtra qué dijo cada persona.</p>
+              </div>
+              <button id="btnClearSpeakerFilter" class="btn-filter-reset hidden">
+                Mostrar todos los asistentes
+              </button>
+            </div>
+
+            <div id="attendeesGrid" class="attendees-grid"></div>
+          </div>
+
+          <!-- Resumen Integral, Bloques por Minuto y Acuerdos -->
+          <div class="card summary-section-card">
+            <h3>Resumen Integral, Bloques por Minuto y Acuerdos</h3>
+            <p id="resSummaryOverview" class="summary-overview-box"></p>
+
+            <div class="summary-two-col">
+              <div>
+                <h4>Desglose Temático por Minutos</h4>
+                <div id="resTopicsList" class="topics-list"></div>
+              </div>
+              <div>
+                <h4>Acuerdos y Compromisos Detectados</h4>
+                <div id="resActionsList" class="actions-list"></div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Línea de Tiempo Completa Minuto a Minuto -->
+          <div class="card timeline-section-card">
+            <div class="timeline-toolbar">
+              <div>
+                <h3>Transcripción Completa Minuto a Minuto</h3>
+                <p class="section-sub">Haz clic en cualquier marca de minuto <code>[MM:SS]</code> para escuchar exactamente ese momento.</p>
+              </div>
+              <div class="search-box">
+                <input
+                  type="search"
+                  id="inputSearchTimeline"
+                  placeholder="Buscar palabra, asistente o minuto (ej. 04:15)..."
+                />
+              </div>
+            </div>
+
+            <div id="timelineContainer" class="timeline-list"></div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- MODAL DE CONFIGURACIÓN DE API KEY (ASSEMBLYAI / DEEPGRAM) -->
+  <div id="settingsModal" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3>Configuración de Motor de Voz y Diarización</h3>
+        <button id="btnCloseSettings" class="btn-icon-ghost">✕</button>
+      </div>
+      <p class="modal-desc">
+        Para transcribir y separar las voces de grabaciones reales de hasta 1 hora en Render, ingresa una API Key de
+        <strong>AssemblyAI</strong> o <strong>Deepgram</strong> (ambas cuentan con amplios créditos gratuitos). También puedes definirla como variable de entorno en Render.
+      </p>
+
+      <div class="form-group">
+        <label for="modalSelectProvider">Proveedor preferido</label>
+        <select id="modalSelectProvider">
+          <option value="assemblyai">AssemblyAI (Recomendado - Universal Diarization)</option>
+          <option value="deepgram">Deepgram (Nova-3 Ultrarrápido)</option>
+        </select>
+      </div>
+
+      <div class="form-group">
+        <label for="modalInputApiKey">API Key</label>
+        <input
+          type="password"
+          id="modalInputApiKey"
+          placeholder="Pega aquí tu API Key de AssemblyAI o Deepgram..."
+          autocomplete="off"
+        />
+      </div>
+
+      <div class="free-keys-links">
+        <span>¿No tienes llave aún? Obtén créditos gratis en:</span>
+        <a href="https://www.assemblyai.com/dashboard/signup" target="_blank" rel="noopener">AssemblyAI</a>
+        <span>•</span>
+        <a href="https://console.deepgram.com/signup" target="_blank" rel="noopener">Deepgram</a>
+      </div>
+
+      <div id="serverEnvHint" class="env-hint"></div>
+
+      <div class="modal-actions">
+        <button id="btnSaveSettings" class="btn-primary-large">Guardar Configuración</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- POPOVER DE EDICIÓN DE ASISTENTE (NOMBRE Y COLOR) -->
+  <div id="speakerEditModal" class="modal-backdrop hidden">
+    <div class="modal-card modal-small">
+      <div class="modal-header">
+        <h3>Personalizar Asistente</h3>
+        <button id="btnCloseSpeakerModal" class="btn-icon-ghost">✕</button>
+      </div>
+      <div class="form-group">
+        <label for="editSpeakerNameInput">Nombre del asistente</label>
+        <input type="text" id="editSpeakerNameInput" placeholder="Ej. Ing. Carlos Ruiz" />
+      </div>
+      <div class="form-group">
+        <label>Color asignado en pantalla y PDF</label>
+        <div id="colorSwatchesContainer" class="color-swatches"></div>
+      </div>
+      <div class="modal-actions">
+        <button id="btnSaveSpeakerEdit" class="btn-primary-large">Aplicar y Actualizar PDF</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,534 @@
+require('dotenv').config();
+const express = require('express');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const crypto = require('node:crypto');
+const multer = require('multer');
+
+const { SPEAKER_COLORS } = require('./colors');
+const {
+  detectPlatform,
+  formatTimestamp,
+  extractAndNormalizeAudio,
+  generateDemoWav
+} = require('./mediaProcessor');
+const {
+  transcribeWithAssemblyAI,
+  transcribeWithDeepgram,
+  buildDemoTranscription
+} = require('./transcribers');
+const { buildIntegralMeetingReport } = require('./meetingAnalyzer');
+const { streamMeetingPdf } = require('./pdfGenerator');
+
+const app = express();
+const PORT = process.env.PORT || 3000;
+
+// Directorios temporales para fragmentos y audios optimizados (compatible con Render /tmp)
+const BASE_TMP = path.join(os.tmpdir(), 'meetscribe-jobs');
+const UPLOADS_DIR = path.join(BASE_TMP, 'uploads');
+const AUDIO_DIR = path.join(BASE_TMP, 'audio');
+fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+fs.mkdirSync(AUDIO_DIR, { recursive: true });
+
+// Almacenamiento en memoria de trabajos y llaves opcionales configuradas en sesión
+const jobs = new Map();
+const runtimeKeys = {
+  assemblyai: process.env.ASSEMBLYAI_API_KEY || '',
+  deepgram: process.env.DEEPGRAM_API_KEY || ''
+};
+
+// Limpieza periódica de archivos temporales mayores a 3 horas para proteger disco en Render
+setInterval(() => {
+  const cutoff = Date.now() - 3 * 60 * 60 * 1000;
+  for (const [id, job] of jobs.entries()) {
+    if (job.createdAtMs < cutoff) {
+      safeUnlink(job.audioPath);
+      safeUnlink(job.rawPath);
+      jobs.delete(id);
+    }
+  }
+}, 20 * 60 * 1000).unref();
+
+function safeUnlink(filePath) {
+  if (!filePath) return;
+  try {
+    if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
+  } catch {
+    // ignorar errores de borrado
+  }
+}
+
+function getEffectiveProvider(preferredProvider = 'auto', headerKey = '', headerProvider = '') {
+  if (headerKey && headerProvider) {
+    return { provider: headerProvider.toLowerCase(), apiKey: headerKey.trim() };
+  }
+  const aai = (process.env.ASSEMBLYAI_API_KEY || runtimeKeys.assemblyai || '').trim();
+  const dg = (process.env.DEEPGRAM_API_KEY || runtimeKeys.deepgram || '').trim();
+
+  if (preferredProvider === 'assemblyai' && aai) return { provider: 'assemblyai', apiKey: aai };
+  if (preferredProvider === 'deepgram' && dg) return { provider: 'deepgram', apiKey: dg };
+
+  if (aai) return { provider: 'assemblyai', apiKey: aai };
+  if (dg) return { provider: 'deepgram', apiKey: dg };
+  return { provider: null, apiKey: null };
+}
+
+// Middlewares
+app.use(express.json({ limit: '10mb' }));
+app.use(express.static(path.join(__dirname, '..', 'public')));
+
+// Multer para subidas directas multipart (además de subida por chunks para archivos >100MB)
+const upload = multer({
+  dest: UPLOADS_DIR,
+  limits: { fileSize: 1500 * 1024 * 1024 } // Hasta 1.5 GB (1+ hora de video HD Teams/Meet)
+});
+
+// ============================================================================
+// ENDPOINTS DE SALUD Y CONFIGURACIÓN
+// ============================================================================
+app.get('/api/health', (req, res) => {
+  const { provider } = getEffectiveProvider();
+  res.json({
+    status: 'ok',
+    service: 'meetscribe-transcriptor',
+    configuredProvider: provider,
+    hasAssemblyAI: Boolean((process.env.ASSEMBLYAI_API_KEY || runtimeKeys.assemblyai || '').trim()),
+    hasDeepgram: Boolean((process.env.DEEPGRAM_API_KEY || runtimeKeys.deepgram || '').trim()),
+    colorsPalette: SPEAKER_COLORS
+  });
+});
+
+app.post('/api/config', (req, res) => {
+  const { assemblyaiKey, deepgramKey } = req.body || {};
+  if (typeof assemblyaiKey === 'string' && assemblyaiKey.trim()) {
+    runtimeKeys.assemblyai = assemblyaiKey.trim();
+  }
+  if (typeof deepgramKey === 'string' && deepgramKey.trim()) {
+    runtimeKeys.deepgram = deepgramKey.trim();
+  }
+  const { provider } = getEffectiveProvider();
+  res.json({
+    ok: true,
+    configuredProvider: provider,
+    hasAssemblyAI: Boolean((process.env.ASSEMBLYAI_API_KEY || runtimeKeys.assemblyai || '').trim()),
+    hasDeepgram: Boolean((process.env.DEEPGRAM_API_KEY || runtimeKeys.deepgram || '').trim())
+  });
+});
+
+// ============================================================================
+// SUBIDA POR FRAGMENTOS (CHUNKS DE 5MB) PARA VIDEOS DE HASTA 1+ HORA EN RENDER
+// ============================================================================
+app.post(
+  '/api/upload/chunk',
+  express.raw({ type: 'application/octet-stream', limit: '15mb' }),
+  (req, res) => {
+    try {
+      const uploadId = String(req.headers['x-upload-id'] || '').replace(/[^a-zA-Z0-9_-]/g, '');
+      const chunkIndex = parseInt(req.headers['x-chunk-index'] || '0', 10);
+      const ext = path
+        .extname(decodeURIComponent(req.headers['x-file-name'] || 'recording.mp4'))
+        .replace(/[^.a-zA-Z0-9]/g, '')
+        .slice(0, 10) || '.mp4';
+
+      if (!uploadId || !Buffer.isBuffer(req.body)) {
+        return res.status(400).json({ error: 'Fragmento de carga inválido.' });
+      }
+
+      const targetPath = path.join(UPLOADS_DIR, `${uploadId}${ext}`);
+      if (chunkIndex === 0 && fs.existsSync(targetPath)) {
+        fs.unlinkSync(targetPath);
+      }
+      fs.appendFileSync(targetPath, req.body);
+      res.json({ ok: true, chunkIndex, bytesReceived: req.body.length });
+    } catch (err) {
+      res.status(500).json({ error: `Error al guardar fragmento: ${err.message}` });
+    }
+  }
+);
+
+app.post('/api/upload/complete', (req, res) => {
+  try {
+    const {
+      uploadId,
+      filename,
+      title,
+      language = 'es',
+      provider = 'auto',
+      expectedSpeakers = '',
+      knownAttendees = '',
+      customApiKey = '',
+      customProvider = ''
+    } = req.body || {};
+
+    const cleanId = String(uploadId || '').replace(/[^a-zA-Z0-9_-]/g, '');
+    const ext =
+      path
+        .extname(filename || 'recording.mp4')
+        .replace(/[^.a-zA-Z0-9]/g, '')
+        .slice(0, 10) || '.mp4';
+    const rawPath = path.join(UPLOADS_DIR, `${cleanId}${ext}`);
+
+    if (!cleanId || !fs.existsSync(rawPath)) {
+      return res.status(404).json({ error: 'No se encontró el archivo cargado en el servidor.' });
+    }
+
+    const eff = getEffectiveProvider(provider, customApiKey, customProvider);
+    if (!eff.apiKey) {
+      safeUnlink(rawPath);
+      return res.status(400).json({
+        error:
+          'Falta configurar una API Key de AssemblyAI o Deepgram. Haz clic en "Configurar API Key" arriba a la derecha (ambas ofrecen créditos gratuitos) o usa el botón de "Probar Demo".'
+      });
+    }
+
+    const jobId = startTranscriptionJob({
+      rawPath,
+      originalFilename: filename || 'grabacion.mp4',
+      title,
+      language,
+      providerInfo: eff,
+      expectedSpeakers,
+      knownAttendees
+    });
+
+    res.json({ ok: true, jobId });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Subida directa multipart (ideal para archivos pequeños/medianos o llamadas por API)
+app.post('/api/transcribe', upload.single('file'), (req, res) => {
+  try {
+    if (!req.file) {
+      return res.status(400).json({ error: 'Debes adjuntar un archivo de audio o video.' });
+    }
+    const {
+      title,
+      language = 'es',
+      provider = 'auto',
+      expectedSpeakers = '',
+      knownAttendees = '',
+      customApiKey = '',
+      customProvider = ''
+    } = req.body || {};
+
+    const eff = getEffectiveProvider(provider, customApiKey, customProvider);
+    if (!eff.apiKey) {
+      safeUnlink(req.file.path);
+      return res.status(400).json({
+        error:
+          'Configura tu API Key de AssemblyAI o Deepgram en el panel de Configuración o variables de entorno.'
+      });
+    }
+
+    const jobId = startTranscriptionJob({
+      rawPath: req.file.path,
+      originalFilename: req.file.originalname || 'grabacion.mp4',
+      title,
+      language,
+      providerInfo: eff,
+      expectedSpeakers,
+      knownAttendees
+    });
+
+    res.json({ ok: true, jobId });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ============================================================================
+// MODO DEMO INTERACTIVO (PERMITE PROBAR FLUJO COMPLETO Y PDF EN 1 CLIC)
+// ============================================================================
+app.post('/api/demo', (req, res) => {
+  const jobId = crypto.randomUUID();
+  const wavPath = path.join(AUDIO_DIR, `${jobId}.wav`);
+  generateDemoWav(wavPath, 28);
+
+  const demoRaw = buildDemoTranscription();
+  const originalFilename = 'Reunion_Seguimiento_Lanzamiento_Teams_2026.mp4';
+  const report = buildIntegralMeetingReport({
+    title: 'Reunión de Seguimiento y Lanzamiento (Demo Teams)',
+    originalFilename,
+    platform: 'Microsoft Teams',
+    provider: demoRaw.provider,
+    language: demoRaw.language,
+    durationSec: demoRaw.durationSec,
+    rawUtterances: demoRaw.utterances
+  });
+
+  const job = {
+    id: jobId,
+    status: 'completed',
+    stage: 'completed',
+    progress: 100,
+    detail: 'Transcripción completada y PDF listo.',
+    createdAtMs: Date.now(),
+    audioPath: wavPath,
+    audioMime: 'audio/wav',
+    rawUtterances: demoRaw.utterances,
+    report
+  };
+
+  jobs.set(jobId, job);
+  res.json({ ok: true, jobId });
+});
+
+// ============================================================================
+// ORQUESTADOR ASÍNCRONO DE EXTRACCIÓN DE AUDIO + DIARIZACIÓN + REPORTE
+// ============================================================================
+function parseSpeakerBounds(expectedSpeakers = '') {
+  if (expectedSpeakers === '2') return { minSpeakers: 2, maxSpeakers: 2 };
+  if (expectedSpeakers === '3-5') return { minSpeakers: 3, maxSpeakers: 5 };
+  if (expectedSpeakers === '6+') return { minSpeakers: 6, maxSpeakers: 10 };
+  return {};
+}
+
+function startTranscriptionJob({
+  rawPath,
+  originalFilename,
+  title,
+  language,
+  providerInfo,
+  expectedSpeakers,
+  knownAttendees
+}) {
+  const jobId = crypto.randomUUID();
+  const audioPath = path.join(AUDIO_DIR, `${jobId}.mp3`);
+  const platform = detectPlatform(originalFilename);
+
+  const job = {
+    id: jobId,
+    status: 'processing',
+    stage: 'extracting_audio',
+    progress: 4,
+    detail: 'Extrayendo y optimizando pista de voz de la grabación...',
+    createdAtMs: Date.now(),
+    rawPath,
+    audioPath,
+    audioMime: 'audio/mpeg',
+    rawUtterances: [],
+    report: null,
+    error: null
+  };
+
+  jobs.set(jobId, job);
+
+  // Ejecutar pipeline asíncrono sin bloquear HTTP
+  (async () => {
+    try {
+      // 1. Extraer audio mono 16kHz con FFmpeg y borrar el video pesado de inmediato
+      const mediaInfo = await extractAndNormalizeAudio(rawPath, audioPath, (pct) => {
+        job.stage = 'extracting_audio';
+        job.progress = Math.max(5, Math.min(20, 4 + Math.round(pct * 0.16)));
+        job.detail = `Extrayendo pista de audio con FFmpeg (${pct}%)...`;
+      });
+      safeUnlink(rawPath);
+      job.rawPath = null;
+
+      // 2. Diarización + Transcripción con el proveedor seleccionado
+      const bounds = parseSpeakerBounds(expectedSpeakers);
+      const sttOptions = {
+        language: language || 'es',
+        ...bounds
+      };
+
+      const onStage = ({ stage, progress, detail }) => {
+        job.stage = stage;
+        job.progress = progress;
+        job.detail = detail;
+      };
+
+      let sttResult;
+      if (providerInfo.provider === 'deepgram') {
+        sttResult = await transcribeWithDeepgram(audioPath, providerInfo.apiKey, sttOptions, onStage);
+      } else {
+        sttResult = await transcribeWithAssemblyAI(
+          audioPath,
+          providerInfo.apiKey,
+          sttOptions,
+          onStage
+        );
+      }
+
+      // 3. Construir reporte integral: asistentes, colores, resumen y línea de tiempo
+      job.stage = 'generating_report';
+      job.progress = 94;
+      job.detail = 'Asignando colores a asistentes y generando reporte integral PDF...';
+
+      const attendeesHint = String(knownAttendees || '')
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+
+      const finalDuration = Math.max(
+        Number(sttResult.durationSec) || 0,
+        Number(mediaInfo.durationSec) || 0
+      );
+
+      job.rawUtterances = sttResult.utterances;
+      job.report = buildIntegralMeetingReport({
+        title,
+        originalFilename,
+        platform,
+        provider: sttResult.provider,
+        language: sttResult.language,
+        durationSec: finalDuration,
+        rawUtterances: sttResult.utterances,
+        knownAttendees: attendeesHint
+      });
+
+      job.status = 'completed';
+      job.stage = 'completed';
+      job.progress = 100;
+      job.detail = '¡Proceso completado! Exportando PDF automáticamente...';
+    } catch (err) {
+      safeUnlink(rawPath);
+      job.status = 'failed';
+      job.stage = 'failed';
+      job.error = err.message || 'Error inesperado durante la transcripción.';
+      job.detail = job.error;
+    }
+  })();
+
+  return jobId;
+}
+
+// ============================================================================
+// CONSULTA DE ESTADO, AUDIO STREAMING, RENOMBRADO DE ASISTENTES Y EXPORTACIÓN PDF
+// ============================================================================
+app.get('/api/jobs/:id', (req, res) => {
+  const job = jobs.get(req.params.id);
+  if (!job) {
+    return res.status(404).json({ error: 'Trabajo de transcripción no encontrado o expirado.' });
+  }
+  res.json({
+    id: job.id,
+    status: job.status,
+    stage: job.stage,
+    progress: job.progress,
+    detail: job.detail,
+    error: job.error,
+    report: job.report
+  });
+});
+
+// Streaming de audio con soporte nativo de Range (permite saltar a cualquier minuto al instante)
+app.get('/api/jobs/:id/audio', (req, res) => {
+  const job = jobs.get(req.params.id);
+  if (!job || !job.audioPath || !fs.existsSync(job.audioPath)) {
+    return res.status(404).json({ error: 'Audio no disponible.' });
+  }
+  res.setHeader('Content-Type', job.audioMime || 'audio/mpeg');
+  res.sendFile(job.audioPath);
+});
+
+// Actualizar nombres o colores de asistentes y recalcular todo el reporte + PDF al instante
+app.patch('/api/jobs/:id/speakers', (req, res) => {
+  const job = jobs.get(req.params.id);
+  if (!job || !job.report) {
+    return res.status(404).json({ error: 'Transcripción no encontrada.' });
+  }
+
+  const { speakers, title } = req.body || {};
+  job.report = buildIntegralMeetingReport({
+    title: title || job.report.title,
+    originalFilename: job.report.originalFilename,
+    platform: job.report.platform,
+    provider: job.report.provider,
+    language: job.report.language.toLowerCase(),
+    durationSec: job.report.durationSec,
+    rawUtterances: job.rawUtterances,
+    existingSpeakers: Array.isArray(speakers) ? speakers : job.report.attendees
+  });
+
+  res.json({ ok: true, report: job.report });
+});
+
+// Descarga directa del PDF integral coloreado
+app.get('/api/jobs/:id/pdf', async (req, res) => {
+  const job = jobs.get(req.params.id);
+  if (!job || !job.report) {
+    return res.status(404).json({ error: 'El reporte aún no está disponible.' });
+  }
+
+  const safeSlug = (job.report.title || 'transcripcion')
+    .replace(/[^a-zA-Z0-9áéíóúñÁÉÍÓÚÑ_-]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 60) || 'Transcripcion_Reunion';
+
+  const asciiFilename = safeSlug.normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+
+  res.setHeader('Content-Type', 'application/pdf');
+  res.setHeader(
+    'Content-Disposition',
+    `attachment; filename="Transcripcion_${asciiFilename}.pdf"`
+  );
+
+  try {
+    await streamMeetingPdf(job.report, res);
+  } catch (err) {
+    if (!res.headersSent) {
+      res.status(500).json({ error: `Error generando PDF: ${err.message}` });
+    }
+  }
+});
+
+// Exportaciones adicionales estilo TurboScribe (TXT y SRT subtítulos)
+app.get('/api/jobs/:id/export/:format', (req, res) => {
+  const job = jobs.get(req.params.id);
+  if (!job || !job.report) {
+    return res.status(404).json({ error: 'Reporte no encontrado.' });
+  }
+  const rpt = job.report;
+  const fmt = req.params.format.toLowerCase();
+  const slug = (rpt.title || 'transcripcion')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-zA-Z0-9_-]+/g, '_')
+    .slice(0, 50);
+
+  if (fmt === 'srt') {
+    const srtBlocks = rpt.timeline.map((seg, i) => {
+      const toSrtTime = (s) => {
+        const ms = Math.floor(((s % 1) || 0) * 1000);
+        return `${formatTimestamp(s, true)},${String(ms).padStart(3, '0')}`;
+      };
+      return `${i + 1}\n${toSrtTime(seg.startSec)} --> ${toSrtTime(seg.endSec)}\n[${seg.speakerName}] ${seg.text}\n`;
+    });
+    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${slug}.srt"`);
+    return res.send(srtBlocks.join('\n'));
+  }
+
+  // Por defecto TXT estructurado
+  const lines = [
+    `====================================================================`,
+    `TRANSCRIPCIÓN INTEGRAL DE REUNIÓN (${rpt.platform})`,
+    `Título: ${rpt.title}`,
+    `Duración: ${rpt.durationFormatted} | Asistentes: ${rpt.attendeesCount} | Palabras: ${rpt.totalWords}`,
+    `====================================================================`,
+    '',
+    'ASISTENTES IDENTIFICADOS:',
+    ...rpt.attendees.map(
+      (a) =>
+        `- ${a.name} [Color: ${a.color.label} ${a.color.hex}] -> ${a.speakingTimeFormatted} (${a.participationPct}%), ${a.interventionsCount} intervenciones`
+    ),
+    '',
+    'RESUMEN EJECUTIVO:',
+    rpt.summary?.overview || '',
+    '',
+    'TRANSCRIPCIÓN MINUTO A MINUTO:',
+    ...rpt.timeline.map((s) => `[${s.timestamp}] ${s.speakerName}: ${s.text}`)
+  ];
+
+  res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+  res.setHeader('Content-Disposition', `attachment; filename="${slug}.txt"`);
+  res.send(lines.join('\n'));
+});
+
+app.listen(PORT, () => {
+  console.log(`MeetScribe Transcriptor activo en http://localhost:${PORT}`);
+});

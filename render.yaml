@@ -1,0 +1,15 @@
+services:
+  - type: web
+    name: meetscribe-transcriptor
+    runtime: node
+    plan: free
+    buildCommand: npm install && node node_modules/ffmpeg-static/install.js
+    startCommand: npm start
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: ASSEMBLYAI_API_KEY
+        sync: false
+      - key: DEEPGRAM_API_KEY
+        sync: false
