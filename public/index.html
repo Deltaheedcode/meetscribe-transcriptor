@@ -3,27 +3,32 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>MeetScribe — Transcriptor Integral de Teams y Google Meet a PDF</title>
+  <title>Transcriptor del Sr Delta — Grabaciones de Teams y Meet a PDF</title>
+  <link
+    rel="icon"
+    type="image/svg+xml"
+    href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23050505'/%3E%3Cpolygon points='32,10 54,52 10,52' fill='%23ffffff'/%3E%3Cpolygon points='30.5,22 43.5,46.5 17.5,46.5' fill='%23050505'/%3E%3C/svg%3E"
+  />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
   <div class="app-shell">
-    <!-- BARRA LATERAL ESTILO TURBOSCRIBE -->
+    <!-- BARRA LATERAL SR DELTA (NEGRO Y BLANCO) -->
     <aside class="sidebar">
       <div class="brand">
-        <div class="brand-icon">
-          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/>
-            <path d="M19 10v2a7 7 0 0 1-14 0v-2"/>
-            <line x1="12" x2="12" y1="19" y2="22"/>
+        <div class="brand-icon" aria-label="Logo Triángulo Delta">
+          <svg width="28" height="28" viewBox="0 0 64 64" fill="none" xmlns="http://www.w3.org/2000/svg">
+            <!-- Triángulo Delta griego clásico (Δ) con trazo derecho acentuado en blanco sobre negro -->
+            <polygon points="32,7 57,55 7,55" fill="#FFFFFF" />
+            <polygon points="30,21 45,49 16,49" fill="#050505" />
           </svg>
         </div>
         <div>
-          <div class="brand-title">MeetScribe</div>
-          <div class="brand-sub">Teams &amp; Meet → PDF</div>
+          <div class="brand-title">Transcriptor del Sr Delta</div>
+          <div class="brand-sub">Teams &amp; Meet → PDF Integral</div>
         </div>
       </div>
 
@@ -49,7 +54,7 @@
 
       <div class="sidebar-footer">
         <div class="capacity-badge">
-          <span class="dot-green"></span>
+          <span class="dot-white"></span>
           Soporta hasta 1+ hora (MP4, WebM, MP3, WAV, M4A)
         </div>
       </div>
@@ -60,8 +65,9 @@
       <!-- TOPBAR -->
       <header class="topbar">
         <div class="platform-pills">
-          <span class="pill-teams">Microsoft Teams</span>
-          <span class="pill-meet">Google Meet</span>
+          <span class="pill-delta">Δ SR DELTA</span>
+          <span class="pill-mono">Microsoft Teams</span>
+          <span class="pill-mono">Google Meet</span>
           <span class="pill-feature">Diarización por Voz + Color por Asistente + Auto-PDF</span>
         </div>
         <div class="topbar-actions">
@@ -74,15 +80,26 @@
 
       <main class="main-content">
         <!-- ================================================================ -->
-        <!-- VISTA 1: SUBIR Y CONFIGURAR GRABACIÓN (ESTILO TURBOSCRIBE)        -->
+        <!-- VISTA 1: SUBIR Y CONFIGURAR GRABACIÓN                             -->
         <!-- ================================================================ -->
         <section id="viewUpload" class="view-section active">
           <div class="hero-header">
-            <h1>Transcripción Integral de Reuniones a PDF</h1>
-            <p>
-              Sube tu grabación de <strong>Microsoft Teams</strong> o <strong>Google Meet</strong> (hasta 1 hora o más).
-              Extraemos automáticamente cada asistente con un <strong>color único</strong>, qué dijo, en qué <strong>minuto exacto</strong> lo dijo y descargamos el <strong>PDF integral</strong> al terminar.
-            </p>
+            <div class="hero-brand-row">
+              <div class="hero-delta-mark" aria-hidden="true">
+                <svg width="34" height="34" viewBox="0 0 64 64" fill="none">
+                  <rect width="64" height="64" rx="14" fill="#09090B" />
+                  <polygon points="32,10 55,53 9,53" fill="#FFFFFF" />
+                  <polygon points="30.2,22.5 44,47.5 17,47.5" fill="#09090B" />
+                </svg>
+              </div>
+              <div>
+                <h1>Transcriptor del Sr Delta</h1>
+                <p>
+                  Sube tu grabación de <strong>Microsoft Teams</strong> o <strong>Google Meet</strong> (hasta 1 hora o más).
+                  Extraemos automáticamente cada asistente con un <strong>color único</strong>, qué dijo, en qué <strong>minuto exacto</strong> lo dijo y descargamos el <strong>PDF integral</strong> al terminar.
+                </p>
+              </div>
+            </div>
           </div>
 
           <div class="upload-grid">
@@ -96,10 +113,9 @@
                   hidden
                 />
                 <div class="drop-icon-circle">
-                  <svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                    <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
-                    <polyline points="17 8 12 3 7 8"/>
-                    <line x1="12" x2="12" y1="3" y2="15"/>
+                  <svg width="32" height="32" viewBox="0 0 64 64" fill="none">
+                    <polygon points="32,8 56,54 8,54" fill="#FFFFFF" />
+                    <polygon points="30,22 44.5,48.5 16.5,48.5" fill="#09090B" />
                   </svg>
                 </div>
                 <h3>Arrastra aquí tu grabación de Teams o Meet</h3>
@@ -112,7 +128,7 @@
               <!-- Vista previa del archivo seleccionado -->
               <div id="selectedFileBox" class="selected-file-box hidden">
                 <div class="file-info-left">
-                  <div class="file-badge-icon">AV</div>
+                  <div class="file-badge-icon">Δ</div>
                   <div>
                     <div id="selectedFileName" class="file-name">reunion.mp4</div>
                     <div class="file-meta-row">
@@ -181,9 +197,9 @@
 
               <div class="action-row">
                 <button id="btnStartTranscribe" class="btn-primary-large" disabled>
-                  <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
-                    <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/>
-                    <path d="M19 10v2a7 7 0 0 1-14 0v-2"/>
+                  <svg width="18" height="18" viewBox="0 0 64 64" fill="none">
+                    <polygon points="32,8 56,54 8,54" fill="currentColor" />
+                    <polygon points="30.2,22 44,48 17,48" fill="#09090B" />
                   </svg>
                   Transcribir Grabación y Exportar PDF
                 </button>
@@ -195,34 +211,34 @@
 
             <!-- Panel explicativo lateral -->
             <div class="card features-card">
-              <h4>¿Qué incluye el procesamiento integral?</h4>
+              <h4>Procesamiento Integral Sr Delta</h4>
               <ul class="feature-steps">
                 <li>
-                  <span class="step-num">1</span>
+                  <span class="step-num">Δ1</span>
                   <div>
                     <strong>Optimización de grabaciones de 1 hora</strong>
                     <p>Carga fragmentada segura y extracción de pista de voz mono 16kHz para procesar videos pesados de Teams y Meet sin cortes.</p>
                   </div>
                 </li>
                 <li>
-                  <span class="step-num">2</span>
+                  <span class="step-num">Δ2</span>
                   <div>
                     <strong>Extracción de asistentes + Código de color</strong>
                     <p>Identifica cuántas personas hablaron, detecta nombres mencionados, asigna un color único a cada asistente y calcula su % de participación.</p>
                   </div>
                 </li>
                 <li>
-                  <span class="step-num">3</span>
+                  <span class="step-num">Δ3</span>
                   <div>
                     <strong>Diálogo íntegro minuto a minuto</strong>
                     <p>Cada intervención registra quién habló, su etiqueta de color y el minuto exacto <code>[MM:SS]</code> sincronizado con el reproductor.</p>
                   </div>
                 </li>
                 <li>
-                  <span class="step-num">4</span>
+                  <span class="step-num">Δ4</span>
                   <div>
                     <strong>Exportación automática a PDF</strong>
-                    <p>Descarga inmediata de un documento PDF ejecutivo con tabla coloreada de asistentes, resumen por bloques de minutos, acuerdos y transcripción completa.</p>
+                    <p>Descarga inmediata de un documento PDF ejecutivo con sello Delta, asistentes coloreados, resumen por minutos, acuerdos y transcripción completa.</p>
                   </div>
                 </li>
               </ul>
@@ -257,15 +273,15 @@
         </section>
 
         <!-- ================================================================ -->
-        <!-- VISTA 3: VISOR INTERACTIVO TURBOSCRIBE + ASISTENTES + PDF         -->
+        <!-- VISTA 3: VISOR INTERACTIVO + ASISTENTES CON COLOR + PDF           -->
         <!-- ================================================================ -->
         <section id="viewResult" class="view-section">
           <!-- Banner confirmación auto-PDF -->
           <div id="autoPdfBanner" class="pdf-toast-banner">
             <div class="pdf-toast-left">
-              <span class="check-circle">✓</span>
+              <span class="check-circle">Δ</span>
               <div>
-                <strong>¡Transcripción integral finalizada!</strong>
+                <strong>¡Transcripción integral del Sr Delta finalizada!</strong>
                 <span id="autoPdfBannerMsg">El reporte PDF con colores por asistente se ha generado y descargado automáticamente.</span>
               </div>
             </div>
@@ -388,7 +404,7 @@
   <div id="settingsModal" class="modal-backdrop hidden">
     <div class="modal-card">
       <div class="modal-header">
-        <h3>Configuración de Motor de Voz y Diarización</h3>
+        <h3>Configuración de Motor de Voz — Sr Delta</h3>
         <button id="btnCloseSettings" class="btn-icon-ghost">✕</button>
       </div>
       <p class="modal-desc">

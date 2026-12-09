@@ -1,6 +1,6 @@
-# MeetScribe — Transcriptor Integral de Grabaciones de Teams y Google Meet a PDF
+# Δ Transcriptor del Sr Delta — Grabaciones de Teams y Google Meet a PDF
 
-Aplicación web estilo **TurboScribe** diseñada para procesar grabaciones de **Microsoft Teams** y **Google Meet** de **hasta 1+ hora**, identificar automáticamente a los asistentes mediante diarización acústica, asignar un **color único a cada participante**, detallar qué dijo cada persona en qué **minuto exacto (`[MM:SS]`)**, generar un resumen integral con acuerdos y **exportar automáticamente el resultado a un documento PDF coloreado**.
+Aplicación web estilo **TurboScribe** con identidad visual **Sr Delta** (negro con blanco y emblema Δ) diseñada para procesar grabaciones de **Microsoft Teams** y **Google Meet** de **hasta 1+ hora**, identificar automáticamente a los asistentes mediante diarización acústica, asignar un **color único a cada participante**, detallar qué dijo cada persona en qué **minuto exacto (`[MM:SS]`)**, generar un resumen integral con acuerdos y **exportar automáticamente el resultado a un documento PDF coloreado**.
 
 ## Características Principales
 

@@ -16,8 +16,46 @@ function cleanText(input = '') {
 }
 
 /**
- * Genera el PDF integral con asistentes coloreados, resumen, temas por minuto
- * y transcripción completa minuto a minuto, haciendo streaming al Writable stream dado.
+ * Dibuja el logotipo vectorial del Triángulo Delta (Δ) en blanco y negro.
+ */
+function drawDeltaLogo(doc, x, y, size = 40) {
+  doc.save();
+  // Marco cuadrado redondeado negro con borde blanco nítido
+  doc
+    .roundedRect(x, y, size, size, 8)
+    .lineWidth(1.3)
+    .fillAndStroke('#050505', '#FFFFFF');
+
+  // Triángulo exterior blanco (Δ)
+  const cx = x + size / 2;
+  const topY = y + size * 0.16;
+  const botY = y + size * 0.84;
+  const halfW = size * 0.36;
+
+  doc
+    .polygon([cx, topY], [cx + halfW, botY], [cx - halfW, botY])
+    .fill('#FFFFFF');
+
+  // Hueco interior negro desplazado levemente a la izquierda para dar el trazo derecho grueso clásico de Δ
+  const innerCx = cx - size * 0.025;
+  const innerTopY = y + size * 0.36;
+  const innerBotY = y + size * 0.75;
+  const innerHalfW = size * 0.2;
+
+  doc
+    .polygon(
+      [innerCx, innerTopY],
+      [innerCx + innerHalfW, innerBotY],
+      [innerCx - innerHalfW, innerBotY]
+    )
+    .fill('#050505');
+
+  doc.restore();
+}
+
+/**
+ * Genera el PDF integral con identidad visual "Transcriptor del Sr Delta" (negro y blanco),
+ * manteniendo los colores únicos asignados a cada asistente y el diálogo minuto a minuto.
  */
 function streamMeetingPdf(report, writableStream) {
   return new Promise((resolve, reject) => {
@@ -26,8 +64,8 @@ function streamMeetingPdf(report, writableStream) {
       margins: { top: 44, bottom: 48, left: 44, right: 44 },
       bufferPages: true,
       info: {
-        Title: cleanText(`Transcripcion Integral - ${report.title}`),
-        Author: 'MeetScribe Transcriptor',
+        Title: cleanText(`Transcriptor del Sr Delta - ${report.title}`),
+        Author: 'Transcriptor del Sr Delta',
         Subject: cleanText(`Grabacion ${report.platform} - ${report.durationFormatted}`)
       }
     });
@@ -55,51 +93,59 @@ function streamMeetingPdf(report, writableStream) {
       doc.moveDown(0.5);
       const y = doc.y;
       doc.save();
-      doc.roundedRect(marginX, y, 4, 16, 2).fill('#2563EB');
+      doc.roundedRect(marginX, y, 4, 16, 2).fill('#09090B');
       doc.restore();
 
       doc
         .font('Helvetica-Bold')
         .fontSize(12.5)
-        .fillColor('#0F172A')
+        .fillColor('#09090B')
         .text(cleanText(label), marginX + 11, y + 1, { width: contentWidth - 12 });
 
       if (subtitle) {
         doc
           .font('Helvetica')
           .fontSize(8.8)
-          .fillColor('#64748B')
+          .fillColor('#52525B')
           .text(cleanText(subtitle), marginX + 11, doc.y + 1, { width: contentWidth - 12 });
       }
       doc.y += 8;
     };
 
     // =========================================================================
-    // 1. PORTADA / ENCABEZADO SUPERIOR
+    // 1. PORTADA / ENCABEZADO SUPERIOR SR DELTA (NEGRO CON BLANCO)
     // =========================================================================
-    const headerHeight = 118;
+    const headerHeight = 122;
     doc.save();
-    doc.rect(0, 0, pageWidth, headerHeight).fill('#0F172A');
-    doc.rect(0, 0, pageWidth, 5).fill('#2563EB');
+    doc.rect(0, 0, pageWidth, headerHeight).fill('#050505');
+    doc.rect(0, headerHeight - 2, pageWidth, 2).fill('#27272A');
     doc.restore();
 
-    // Etiqueta de plataforma
-    const badgeText = cleanText(`${report.platform.toUpperCase()}  •  REPORTE INTEGRAL`);
+    // Dibujar emblema Triángulo Delta blanco y negro a la izquierda
+    drawDeltaLogo(doc, marginX, 20, 44);
+
+    const headerTextX = marginX + 56;
+    const headerTextW = contentWidth - 56;
+
+    // Marca Sr Delta + Plataforma
+    const badgeText = cleanText(
+      `TRANSCRIPTOR DEL SR DELTA   •   ${report.platform.toUpperCase()}   •   REPORTE INTEGRAL`
+    );
     doc
       .font('Helvetica-Bold')
       .fontSize(8)
-      .fillColor('#60A5FA')
-      .text(badgeText, marginX, 20, { width: contentWidth });
+      .fillColor('#D4D4D8')
+      .text(badgeText, headerTextX, 21, { width: headerTextW });
 
     // Título de la reunión
-    const titleStr = cleanText(report.title || 'Grabación de Reunión').slice(0, 95);
+    const titleStr = cleanText(report.title || 'Grabación de Reunión').slice(0, 90);
     doc
       .font('Helvetica-Bold')
-      .fontSize(17)
+      .fontSize(16.5)
       .fillColor('#FFFFFF')
-      .text(titleStr, marginX, 35, { width: contentWidth, lineGap: 2 });
+      .text(titleStr, headerTextX, 36, { width: headerTextW, lineGap: 2 });
 
-    // Metadatos clave
+    // Metadatos clave en barra inferior del encabezado
     const dateFormatted = new Date(report.createdAt || Date.now()).toLocaleString('es-ES', {
       dateStyle: 'medium',
       timeStyle: 'short'
@@ -114,8 +160,8 @@ function streamMeetingPdf(report, writableStream) {
     doc
       .font('Helvetica')
       .fontSize(8.5)
-      .fillColor('#CBD5E1')
-      .text(metaLine, marginX, 92, { width: contentWidth });
+      .fillColor('#E4E4E7')
+      .text(metaLine, marginX, 96, { width: contentWidth });
 
     doc.y = headerHeight + 18;
 
@@ -135,7 +181,7 @@ function streamMeetingPdf(report, writableStream) {
       const colorBg = att.color?.bg || '#EFF6FF';
       const colorBorder = att.color?.border || '#BFDBFE';
 
-      // Fondo tarjeta y barra lateral
+      // Fondo tarjeta y barra lateral con el color asignado al asistente
       doc.save();
       doc
         .roundedRect(marginX, cardY, contentWidth, cardHeight, 6)
@@ -164,7 +210,7 @@ function streamMeetingPdf(report, writableStream) {
       doc
         .font('Helvetica-Bold')
         .fontSize(10.5)
-        .fillColor('#0F172A')
+        .fillColor('#09090B')
         .text(cleanText(att.name), nameX, cardY + 8, {
           width: 240,
           lineBreak: false
@@ -174,7 +220,7 @@ function streamMeetingPdf(report, writableStream) {
       doc
         .font('Helvetica')
         .fontSize(8.2)
-        .fillColor('#475569')
+        .fillColor('#3F3F46')
         .text(
           cleanText(
             `Color: ${colorName}  •  1ra intervención: min ${att.firstMinute}  •  ${att.interventionsCount} intervenciones`
@@ -199,7 +245,6 @@ function streamMeetingPdf(report, writableStream) {
           { width: rightWidth, align: 'right', lineBreak: false }
         );
 
-      // Barra vectorial de porcentaje
       const barY = cardY + 27;
       const barWidth = 120;
       const barX = marginX + contentWidth - barWidth - 12;
@@ -236,13 +281,13 @@ function streamMeetingPdf(report, writableStream) {
         doc.save();
         doc
           .roundedRect(marginX, boxY, contentWidth, boxH, 6)
-          .fillAndStroke('#F8FAFC', '#E2E8F0');
+          .fillAndStroke('#FAFAFA', '#E4E4E7');
         doc.restore();
 
         doc
           .font('Helvetica')
           .fontSize(9.5)
-          .fillColor('#1E293B')
+          .fillColor('#18181B')
           .text(overviewText, marginX + 12, boxY + 10, {
             width: contentWidth - 24,
             lineGap: 2.5
@@ -260,7 +305,7 @@ function streamMeetingPdf(report, writableStream) {
         doc
           .font('Helvetica-Bold')
           .fontSize(10)
-          .fillColor('#0F172A')
+          .fillColor('#09090B')
           .text('Desglose Temático por Minutos:', marginX, doc.y + 2);
         doc.y += 5;
 
@@ -273,13 +318,14 @@ function streamMeetingPdf(report, writableStream) {
 
           const itemY = doc.y;
           doc.save();
-          doc.circle(marginX + 6, itemY + 7, 3).fill('#2563EB');
+          // Pequeño triángulo Delta negro como viñeta
+          doc.polygon([marginX + 6, itemY + 3], [marginX + 10, itemY + 10], [marginX + 2, itemY + 10]).fill('#09090B');
           doc.restore();
 
           doc
             .font('Helvetica-Bold')
             .fontSize(9)
-            .fillColor('#1E40AF')
+            .fillColor('#09090B')
             .text(
               cleanText(`[${blk.range}]  ${blk.topicTitle}`),
               marginX + 15,
@@ -290,7 +336,7 @@ function streamMeetingPdf(report, writableStream) {
           doc
             .font('Helvetica')
             .fontSize(8.8)
-            .fillColor('#334155')
+            .fillColor('#3F3F46')
             .text(desc, marginX + 15, doc.y + 1, {
               width: contentWidth - 20,
               lineGap: 2
@@ -306,7 +352,7 @@ function streamMeetingPdf(report, writableStream) {
         doc
           .font('Helvetica-Bold')
           .fontSize(10)
-          .fillColor('#0F172A')
+          .fillColor('#09090B')
           .text('Acuerdos y Compromisos Detectados:', marginX, doc.y + 4);
         doc.y += 6;
 
@@ -317,10 +363,10 @@ function streamMeetingPdf(report, writableStream) {
           ensureSpace(h + 22);
 
           const ay = doc.y;
-          const actColor = act.color?.hex || '#059669';
+          const actColor = act.color?.hex || '#09090B';
 
           doc.save();
-          doc.roundedRect(marginX, ay, contentWidth, h + 18, 4).fill('#F8FAFC');
+          doc.roundedRect(marginX, ay, contentWidth, h + 18, 4).fill('#FAFAFA');
           doc.roundedRect(marginX, ay, 3.5, h + 18, 2).fill(actColor);
           doc.restore();
 
@@ -338,7 +384,7 @@ function streamMeetingPdf(report, writableStream) {
           doc
             .font('Helvetica')
             .fontSize(8.8)
-            .fillColor('#1E293B')
+            .fillColor('#18181B')
             .text(lineText, marginX + 10, ay + 15, {
               width: contentWidth - 20,
               lineGap: 2
@@ -369,11 +415,9 @@ function streamMeetingPdf(report, writableStream) {
       });
       const blockHeight = textHeight + 26;
 
-      // Si el bloque cabe en una página pero no en el resto actual, saltar limpio
       if (blockHeight < maxContentY - 60) {
         ensureSpace(blockHeight + 8);
       } else {
-        // Para monólogos muy largos (>1 página), asegurar al menos cabecera + 4 líneas
         ensureSpace(85);
       }
 
@@ -400,30 +444,29 @@ function streamMeetingPdf(report, writableStream) {
           lineBreak: false
         });
 
-      // Píldora gris con el minuto exacto
+      // Píldora monocromática con el minuto exacto
       doc.font('Helvetica-Bold').fontSize(8.2);
       const timeBadgeW = doc.widthOfString(timeLabel) + 14;
       const timeX = marginX + 16 + spkBadgeW;
 
       doc.save();
-      doc.roundedRect(timeX, startY + 0.5, timeBadgeW, 15, 4).fill('#F1F5F9');
+      doc.roundedRect(timeX, startY + 0.5, timeBadgeW, 15, 4).fill('#F4F4F5');
       doc.restore();
 
       doc
         .font('Helvetica-Bold')
         .fontSize(8)
-        .fillColor('#475569')
+        .fillColor('#27272A')
         .text(timeLabel, timeX + 7, startY + 4, {
           width: timeBadgeW - 8,
           lineBreak: false
         });
 
-      // Texto hablado (puede ocupar múltiples líneas o páginas si es muy extenso)
       const startPage = doc.bufferedPageRange().count;
       doc
         .font('Helvetica')
         .fontSize(9.6)
-        .fillColor('#1E293B')
+        .fillColor('#18181B')
         .text(segText, marginX + 12, startY + 21, {
           width: innerWidth,
           lineGap: 2.6
@@ -432,14 +475,12 @@ function streamMeetingPdf(report, writableStream) {
       const endY = doc.y;
       const endPage = doc.bufferedPageRange().count;
 
-      // Barra vertical izquierda del color del asistente si quedó en la misma página
       if (endPage === startPage) {
         const barH = Math.max(22, endY - startY + 2);
         doc.save();
         doc.roundedRect(marginX, startY, 3.8, barH, 2).fill(spkColor);
         doc.restore();
       } else {
-        // Si cruzó salto de página, dibujar la barra en la página actual hasta endY
         const barH = Math.max(16, endY - 46);
         doc.save();
         doc.roundedRect(marginX, 46, 3.8, barH, 2).fill(spkColor);
@@ -450,7 +491,7 @@ function streamMeetingPdf(report, writableStream) {
     }
 
     // =========================================================================
-    // 5. NUMERACIÓN DE PÁGINAS Y PIE DE PÁGINA (SIN CREAR PÁGINAS EXTRA)
+    // 5. NUMERACIÓN DE PÁGINAS Y PIE DE PÁGINA SR DELTA
     // =========================================================================
     const range = doc.bufferedPageRange();
     for (let i = 0; i < range.count; i++) {
@@ -464,25 +505,25 @@ function streamMeetingPdf(report, writableStream) {
         .moveTo(marginX, footerY - 6)
         .lineTo(pageWidth - marginX, footerY - 6)
         .lineWidth(0.5)
-        .strokeColor('#E2E8F0')
+        .strokeColor('#E4E4E7')
         .stroke();
       doc.restore();
 
       doc
         .font('Helvetica')
         .fontSize(7.8)
-        .fillColor('#64748B')
+        .fillColor('#52525B')
         .text(
-          cleanText(`MeetScribe • ${report.platform} • ${report.title.slice(0, 55)}`),
+          cleanText(`Transcriptor del Sr Delta • ${report.platform} • ${report.title.slice(0, 50)}`),
           marginX,
           footerY,
-          { width: contentWidth * 0.7, lineBreak: false }
+          { width: contentWidth * 0.72, lineBreak: false }
         );
 
       doc
         .font('Helvetica-Bold')
         .fontSize(7.8)
-        .fillColor('#475569')
+        .fillColor('#09090B')
         .text(`Página ${i + 1} de ${range.count}`, marginX, footerY, {
           width: contentWidth,
           align: 'right',

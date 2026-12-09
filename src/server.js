@@ -91,7 +91,8 @@ app.get('/api/health', (req, res) => {
   const { provider } = getEffectiveProvider();
   res.json({
     status: 'ok',
-    service: 'meetscribe-transcriptor',
+    service: 'transcriptor-sr-delta',
+    brand: 'Transcriptor del Sr Delta',
     configuredProvider: provider,
     hasAssemblyAI: Boolean((process.env.ASSEMBLYAI_API_KEY || runtimeKeys.assemblyai || '').trim()),
     hasDeepgram: Boolean((process.env.DEEPGRAM_API_KEY || runtimeKeys.deepgram || '').trim()),
@@ -464,7 +465,7 @@ app.get('/api/jobs/:id/pdf', async (req, res) => {
   res.setHeader('Content-Type', 'application/pdf');
   res.setHeader(
     'Content-Disposition',
-    `attachment; filename="Transcripcion_${asciiFilename}.pdf"`
+    `attachment; filename="SrDelta_${asciiFilename}.pdf"`
   );
 
   try {
@@ -506,7 +507,7 @@ app.get('/api/jobs/:id/export/:format', (req, res) => {
   // Por defecto TXT estructurado
   const lines = [
     `====================================================================`,
-    `TRANSCRIPCIÓN INTEGRAL DE REUNIÓN (${rpt.platform})`,
+    `Δ TRANSCRIPTOR DEL SR DELTA — REPORTE INTEGRAL (${rpt.platform})`,
     `Título: ${rpt.title}`,
     `Duración: ${rpt.durationFormatted} | Asistentes: ${rpt.attendeesCount} | Palabras: ${rpt.totalWords}`,
     `====================================================================`,
@@ -530,5 +531,5 @@ app.get('/api/jobs/:id/export/:format', (req, res) => {
 });
 
 app.listen(PORT, () => {
-  console.log(`MeetScribe Transcriptor activo en http://localhost:${PORT}`);
+  console.log(`Transcriptor del Sr Delta activo en http://localhost:${PORT}`);
 });
