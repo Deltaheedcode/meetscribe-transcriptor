@@ -26,6 +26,8 @@ Abre `http://localhost:3000`. Puedes configurar `ASSEMBLYAI_API_KEY` o `DEEPGRAM
 
 ## Despliegue en Render
 
+[![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/Deltaheedcode/meetscribe-transcriptor)
+
 El repositorio incluye un archivo Blueprint [`render.yaml`](./render.yaml) listo para desplegar en **Render**:
 
 1. Conecta este repositorio en **Render → New → Blueprint** (o **Web Service**).
