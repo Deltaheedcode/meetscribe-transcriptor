@@ -71,9 +71,9 @@
           <span class="pill-feature">Diarización por Voz + Color por Asistente + Auto-PDF</span>
         </div>
         <div class="topbar-actions">
-          <button id="btnOpenSettings" class="btn-api-status" title="Configurar proveedor de transcripción">
-            <span id="apiStatusDot" class="status-dot warn"></span>
-            <span id="apiStatusText">Configurar API Key</span>
+          <button id="btnOpenSettings" class="btn-api-status" title="Motor de IA configurado y listo">
+            <span id="apiStatusDot" class="status-dot ok"></span>
+            <span id="apiStatusText">Motor IA Integrado Listo</span>
           </button>
         </div>
       </header>
@@ -400,47 +400,44 @@
     </div>
   </div>
 
-  <!-- MODAL DE CONFIGURACIÓN DE API KEY (ASSEMBLYAI / DEEPGRAM) -->
+  <!-- MODAL OPCIONAL DE MOTOR DE VOZ -->
   <div id="settingsModal" class="modal-backdrop hidden">
     <div class="modal-card">
       <div class="modal-header">
-        <h3>Configuración de Motor de Voz — Sr Delta</h3>
+        <h3>Motor de Transcripción — Sr Delta</h3>
         <button id="btnCloseSettings" class="btn-icon-ghost">✕</button>
       </div>
       <p class="modal-desc">
-        Para transcribir y separar las voces de grabaciones reales de hasta 1 hora en Render, ingresa una API Key de
-        <strong>AssemblyAI</strong> o <strong>Deepgram</strong> (ambas cuentan con amplios créditos gratuitos). También puedes definirla como variable de entorno en Render.
+        El <strong>Motor IA Integrado Sr Delta (Whisper + Pyannote)</strong> ya viene preconfigurado y listo para transcribir grabaciones de hasta 1 hora <strong>sin necesidad de API Key</strong>. Opcionalmente puedes conectar una llave cloud externa si lo deseas.
       </p>
 
       <div class="form-group">
-        <label for="modalSelectProvider">Proveedor preferido</label>
+        <label for="modalSelectProvider">Modo de procesamiento</label>
         <select id="modalSelectProvider">
-          <option value="assemblyai">AssemblyAI (Recomendado - Universal Diarization)</option>
-          <option value="deepgram">Deepgram (Nova-3 Ultrarrápido)</option>
+          <option value="integrated" selected>Motor IA Integrado Sr Delta (Listo • Sin API Key)</option>
+          <option value="assemblyai">AssemblyAI Cloud (Opcional con API Key)</option>
+          <option value="deepgram">Deepgram Nova-3 Cloud (Opcional con API Key)</option>
         </select>
       </div>
 
-      <div class="form-group">
-        <label for="modalInputApiKey">API Key</label>
+      <div id="cloudKeyGroup" class="form-group hidden" style="margin-top: 12px;">
+        <label for="modalInputApiKey">API Key Cloud (solo para AssemblyAI / Deepgram)</label>
         <input
           type="password"
           id="modalInputApiKey"
-          placeholder="Pega aquí tu API Key de AssemblyAI o Deepgram..."
+          placeholder="Pega aquí tu API Key opcional..."
           autocomplete="off"
         />
       </div>
 
-      <div class="free-keys-links">
-        <span>¿No tienes llave aún? Obtén créditos gratis en:</span>
-        <a href="https://www.assemblyai.com/dashboard/signup" target="_blank" rel="noopener">AssemblyAI</a>
-        <span>•</span>
-        <a href="https://console.deepgram.com/signup" target="_blank" rel="noopener">Deepgram</a>
+      <div id="integratedReadyHint" class="env-hint" style="margin-top: 12px;">
+        ✓ Todo configurado automáticamente: solo selecciona tu archivo, pulsa Transcribir y se descargará tu PDF.
       </div>
 
-      <div id="serverEnvHint" class="env-hint"></div>
+      <div id="serverEnvHint" class="env-hint hidden"></div>
 
       <div class="modal-actions">
-        <button id="btnSaveSettings" class="btn-primary-large">Guardar Configuración</button>
+        <button id="btnSaveSettings" class="btn-primary-large">Guardar Preferencia</button>
       </div>
     </div>
   </div>

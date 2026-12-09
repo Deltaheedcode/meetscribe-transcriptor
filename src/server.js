@@ -93,7 +93,9 @@ app.get('/api/health', (req, res) => {
     status: 'ok',
     service: 'transcriptor-sr-delta',
     brand: 'Transcriptor del Sr Delta',
-    configuredProvider: provider,
+    integratedEngineReady: true,
+    configuredProvider: provider || 'integrated',
+    hasCloudKey: Boolean(provider),
     hasAssemblyAI: Boolean((process.env.ASSEMBLYAI_API_KEY || runtimeKeys.assemblyai || '').trim()),
     hasDeepgram: Boolean((process.env.DEEPGRAM_API_KEY || runtimeKeys.deepgram || '').trim()),
     colorsPalette: SPEAKER_COLORS
@@ -175,12 +177,19 @@ app.post('/api/upload/complete', (req, res) => {
     }
 
     const eff = getEffectiveProvider(provider, customApiKey, customProvider);
-    if (!eff.apiKey) {
-      safeUnlink(rawPath);
-      return res.status(400).json({
-        error:
-          'Falta configurar una API Key de AssemblyAI o Deepgram. Haz clic en "Configurar API Key" arriba a la derecha (ambas ofrecen créditos gratuitos) o usa el botón de "Probar Demo".'
+
+    // Si no hay API Key externa (o el usuario usa el modo integrado por defecto),
+    // preparar el audio con FFmpeg en el servidor y procesar con el Motor IA Integrado sin API Key.
+    if (!eff.apiKey || provider === 'integrated') {
+      const jobId = startLocalPrepJob({
+        rawPath,
+        originalFilename: filename || 'grabacion.mp4',
+        title,
+        language,
+        expectedSpeakers,
+        knownAttendees
       });
+      return res.json({ ok: true, jobId, mode: 'integrated' });
     }
 
     const jobId = startTranscriptionJob({
@@ -193,7 +202,7 @@ app.post('/api/upload/complete', (req, res) => {
       knownAttendees
     });
 
-    res.json({ ok: true, jobId });
+    res.json({ ok: true, jobId, mode: 'cloud' });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -216,12 +225,16 @@ app.post('/api/transcribe', upload.single('file'), (req, res) => {
     } = req.body || {};
 
     const eff = getEffectiveProvider(provider, customApiKey, customProvider);
-    if (!eff.apiKey) {
-      safeUnlink(req.file.path);
-      return res.status(400).json({
-        error:
-          'Configura tu API Key de AssemblyAI o Deepgram en el panel de Configuración o variables de entorno.'
+    if (!eff.apiKey || provider === 'integrated') {
+      const jobId = startLocalPrepJob({
+        rawPath: req.file.path,
+        originalFilename: req.file.originalname || 'grabacion.mp4',
+        title,
+        language,
+        expectedSpeakers,
+        knownAttendees
       });
+      return res.json({ ok: true, jobId, mode: 'integrated' });
     }
 
     const jobId = startTranscriptionJob({
@@ -285,6 +298,73 @@ function parseSpeakerBounds(expectedSpeakers = '') {
   if (expectedSpeakers === '3-5') return { minSpeakers: 3, maxSpeakers: 5 };
   if (expectedSpeakers === '6+') return { minSpeakers: 6, maxSpeakers: 10 };
   return {};
+}
+
+/**
+ * Prepara y optimiza el audio con FFmpeg en el servidor para el Motor IA Integrado (0 API Keys).
+ */
+function startLocalPrepJob({
+  rawPath,
+  originalFilename,
+  title,
+  language,
+  expectedSpeakers,
+  knownAttendees
+}) {
+  const jobId = crypto.randomUUID();
+  const audioPath = path.join(AUDIO_DIR, `${jobId}.mp3`);
+  const platform = detectPlatform(originalFilename);
+  const speakerBounds = parseSpeakerBounds(expectedSpeakers);
+
+  const job = {
+    id: jobId,
+    mode: 'integrated',
+    status: 'processing',
+    stage: 'extracting_audio',
+    progress: 6,
+    detail: 'Extrayendo y optimizando pista de voz con FFmpeg...',
+    createdAtMs: Date.now(),
+    rawPath,
+    audioPath,
+    audioMime: 'audio/mpeg',
+    title,
+    originalFilename,
+    platform,
+    language: language || 'es',
+    speakerBounds,
+    knownAttendees: String(knownAttendees || ''),
+    durationSec: 0,
+    rawUtterances: [],
+    report: null,
+    error: null
+  };
+
+  jobs.set(jobId, job);
+
+  (async () => {
+    try {
+      const mediaInfo = await extractAndNormalizeAudio(rawPath, audioPath, (pct) => {
+        job.stage = 'extracting_audio';
+        job.progress = Math.max(6, Math.min(21, 6 + Math.round(pct * 0.15)));
+        job.detail = `Optimizando pista de voz con FFmpeg (${pct}%)...`;
+      });
+      safeUnlink(rawPath);
+      job.rawPath = null;
+      job.durationSec = Number(mediaInfo.durationSec) || 0;
+      job.status = 'ready_for_local_ai';
+      job.stage = 'ready_for_local_ai';
+      job.progress = 22;
+      job.detail = 'Audio optimizado. Iniciando motor neuronal integrado Sr Delta...';
+    } catch (err) {
+      safeUnlink(rawPath);
+      job.status = 'failed';
+      job.stage = 'failed';
+      job.error = err.message || 'Error al extraer audio de la grabación.';
+      job.detail = job.error;
+    }
+  })();
+
+  return jobId;
 }
 
 function startTranscriptionJob({
@@ -407,13 +487,67 @@ app.get('/api/jobs/:id', (req, res) => {
   }
   res.json({
     id: job.id,
+    mode: job.mode || 'cloud',
     status: job.status,
     stage: job.stage,
     progress: job.progress,
     detail: job.detail,
+    language: job.language || 'es',
+    speakerBounds: job.speakerBounds || {},
     error: job.error,
     report: job.report
   });
+});
+
+// Recibe las intervenciones transcritas por el Motor IA Integrado y construye el reporte + PDF
+app.post('/api/jobs/:id/finalize', (req, res) => {
+  try {
+    const job = jobs.get(req.params.id);
+    if (!job) {
+      return res.status(404).json({ error: 'Trabajo no encontrado.' });
+    }
+
+    const { utterances = [], durationSec = 0, language, provider } = req.body || {};
+    const attendeesHint = String(job.knownAttendees || '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+    const safeUtterances =
+      Array.isArray(utterances) && utterances.length > 0
+        ? utterances
+        : [
+            {
+              id: 'utt_1',
+              rawSpeakerId: 'SPK_1',
+              startSec: 0,
+              endSec: Math.max(1, Number(durationSec) || Number(job.durationSec) || 1),
+              text: '(No se detectó voz audible clara en la grabación)',
+              confidence: 0.5
+            }
+          ];
+
+    job.rawUtterances = safeUtterances;
+    job.report = buildIntegralMeetingReport({
+      title: job.title,
+      originalFilename: job.originalFilename,
+      platform: job.platform,
+      provider: provider || 'Motor IA Integrado Sr Delta',
+      language: language || job.language || 'es',
+      durationSec: Math.max(Number(durationSec) || 0, Number(job.durationSec) || 0),
+      rawUtterances: safeUtterances,
+      knownAttendees: attendeesHint
+    });
+
+    job.status = 'completed';
+    job.stage = 'completed';
+    job.progress = 100;
+    job.detail = '¡Transcripción completada! Exportando PDF automáticamente...';
+
+    res.json({ ok: true, report: job.report });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
 });
 
 // Streaming de audio con soporte nativo de Range (permite saltar a cualquier minuto al instante)

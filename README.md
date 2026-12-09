@@ -7,8 +7,11 @@ Aplicación web estilo **TurboScribe** con identidad visual **Sr Delta** (negro 
 - **Soporte para Grabaciones Largas (1+ Hora)**:
   - Carga fragmentada en bloques de `5 MB` desde el navegador para evitar límites de memoria o timeouts HTTP en Render.
   - Extracción y optimización automática de audio con **FFmpeg** (`mono 16kHz 48kbps MP3`) en streaming desde disco.
+- **Listo para Usar sin API Key (Cargar, Transcribir y Ya)**:
+  - Incluye el **Motor IA Integrado Sr Delta** (**Whisper + Pyannote Segmentation 3.0** acelerado con WebGPU / WASM) preconfigurado por defecto, sin necesidad de registrar ni configurar llaves externas.
+  - Opcionalmente admite conectar llaves Cloud de **AssemblyAI** o **Deepgram Nova-3** desde Opciones Avanzadas.
 - **Extracción de Asistentes y Código de Colores**:
-  - Diarización por voz con **AssemblyAI** o **Deepgram Nova-3**.
+  - Diarización acústica por voz que separa automáticamente a los participantes a lo largo de toda la grabación.
   - Inferencia automática de nombres propios cuando los participantes se presentan o se ceden la palabra, además de edición rápida de nombre y color desde la interfaz.
   - Cálculo de métricas por asistente: porcentaje de participación, tiempo total hablado, número de intervenciones y minuto de primera intervención.
 - **Reporte Integral y Exportación Automática a PDF**:
