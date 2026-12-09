@@ -521,7 +521,7 @@ function consolidateSpeakerTurns(segments, samples) {
       curStart = splitSec;
     }
 
-    if (turn.end - curStart >= 0.38) {
+    if (turn.end - curStart >= 0.65) {
       finalTurns.push({
         globalId: turn.globalId,
         start: Number(curStart.toFixed(2)),
@@ -556,7 +556,7 @@ function mapWhisperLanguage(langCode = 'es') {
 function isHallucination(text = '') {
   const clean = text.trim();
   if (!clean || clean.length < 2) return true;
-  if (/^[\s.,?!;:\-_()[\]]+$/.test(clean)) return true;
+  if (/^[\s.,?!;:\-_()[\]<>«»*]+$/.test(clean)) return true;
   const lower = clean.toLowerCase();
   const patterns = [
     'subtítulos realizados por',
