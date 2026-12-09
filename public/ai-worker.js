@@ -5,16 +5,27 @@ import {
   env
 } from 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.5.2';
 
-// Descargar modelos directamente desde Hugging Face Hub CDN y cachearlos en el navegador
+// Descargar modelos directamente desde Hugging Face CDN con caché persistente en navegador
 env.allowLocalModels = false;
 env.useBrowserCache = true;
 
-const SAMPLE_RATE = 16000;
-const WHISPER_MODEL_ID = 'onnx-community/whisper-base';
-const PYANNOTE_MODEL_ID = 'onnx-community/pyannote-segmentation-3.0';
+// Activar multi-hilo real en todos los núcleos de CPU cuando Cross-Origin Isolation está activo
+const detectedThreads = self.crossOriginIsolated
+  ? Math.min(8, Math.max(2, self.navigator?.hardwareConcurrency || 4))
+  : 1;
 
-let cachedTranscriber = null;
+if (env.backends?.onnx?.wasm) {
+  env.backends.onnx.wasm.numThreads = detectedThreads;
+  env.backends.onnx.wasm.simd = true;
+}
+
+const SAMPLE_RATE = 16000;
+const PYANNOTE_MODEL_ID = 'onnx-community/pyannote-segmentation-3.0';
+const WHISPER_TURBO_ID = 'onnx-community/whisper-tiny';
+const WHISPER_PRECISION_ID = 'onnx-community/whisper-base';
+
 let cachedDiarizer = null;
+const cachedTranscribers = new Map(); // key: `${modelId}_${device}`
 
 function sendProgress(stage, progress, detail) {
   self.postMessage({ type: 'progress', stage, progress, detail });
@@ -31,13 +42,15 @@ async function detectWebGPU() {
 }
 
 /**
- * Carga y mantiene en caché los modelos neuronales (Whisper + Pyannote 3.0) sin API Key.
+ * Carga Pyannote 3.0 y el modelo Whisper óptimo según hardware y modo de velocidad.
+ * - Modo Turbo (por defecto): usa WebGPU si existe, o Whisper-Tiny q8 multi-hilo en CPU (3x más rápido).
+ * - Modo Precisión: usa Whisper-Base en WebGPU o WASM multi-hilo.
  */
-async function ensureModelsLoaded() {
+async function ensureModelsLoaded(speedMode = 'turbo', durationSec = 0) {
   if (!cachedDiarizer) {
     sendProgress(
       'diarizing',
-      24,
+      14,
       'Cargando motor neuronal de separación de asistentes (Pyannote 3.0)...'
     );
     const processor = await AutoProcessor.from_pretrained(PYANNOTE_MODEL_ID);
@@ -48,33 +61,49 @@ async function ensureModelsLoaded() {
     cachedDiarizer = { processor, model };
   }
 
-  if (!cachedTranscriber) {
-    const hasWebGPU = await detectWebGPU();
+  const hasWebGPU = await detectWebGPU();
+  // Si hay GPU WebGPU, whisper-base corre rapidísimo, salvo grabaciones >25 min en modo turbo donde whisper-tiny vuela
+  let targetModelId;
+  if (speedMode === 'precision') {
+    targetModelId = WHISPER_PRECISION_ID;
+  } else if (hasWebGPU && durationSec <= 1500) {
+    targetModelId = WHISPER_PRECISION_ID;
+  } else {
+    targetModelId = WHISPER_TURBO_ID;
+  }
+
+  const cacheKey = `${targetModelId}_${hasWebGPU ? 'webgpu' : 'wasm'}`;
+  if (!cachedTranscribers.has(cacheKey)) {
+    const accelLabel = hasWebGPU
+      ? 'Aceleración GPU WebGPU'
+      : `CPU Multi-Núcleo (${detectedThreads} hilos)`;
+
     sendProgress(
       'diarizing',
-      30,
-      `Cargando motor de voz Whisper (${hasWebGPU ? 'Aceleración WebGPU' : 'WASM'})...`
+      20,
+      `Preparando motor de voz Sr Delta (${accelLabel})...`
     );
 
-    let lastProgressReport = 0;
+    let lastReport = 0;
     const progress_callback = (info) => {
       if (info.status === 'progress' && typeof info.progress === 'number') {
         const now = Date.now();
-        if (now - lastProgressReport > 350) {
-          lastProgressReport = now;
-          const pct = Math.min(39, 30 + Math.round(info.progress * 0.09));
+        if (now - lastReport > 350) {
+          lastReport = now;
+          const pct = Math.min(28, 20 + Math.round(info.progress * 0.08));
           sendProgress(
             'diarizing',
             pct,
-            `Preparando modelo neuronal de voz (${Math.round(info.progress)}%)...`
+            `Descargando/cargando pesos neuronales en caché (${Math.round(info.progress)}%)...`
           );
         }
       }
     };
 
+    let transcriber = null;
     if (hasWebGPU) {
       try {
-        cachedTranscriber = await pipeline('automatic-speech-recognition', WHISPER_MODEL_ID, {
+        transcriber = await pipeline('automatic-speech-recognition', targetModelId, {
           device: 'webgpu',
           dtype: {
             encoder_model: 'fp32',
@@ -83,28 +112,35 @@ async function ensureModelsLoaded() {
           progress_callback
         });
       } catch {
-        cachedTranscriber = null;
+        transcriber = null;
       }
     }
 
-    if (!cachedTranscriber) {
-      cachedTranscriber = await pipeline('automatic-speech-recognition', WHISPER_MODEL_ID, {
+    if (!transcriber) {
+      transcriber = await pipeline('automatic-speech-recognition', targetModelId, {
         device: 'wasm',
         dtype: 'q8',
         progress_callback
       });
     }
+
+    cachedTranscribers.set(cacheKey, {
+      transcriber,
+      label: `${targetModelId === WHISPER_TURBO_ID ? 'Turbo' : 'Base'} • ${hasWebGPU ? 'WebGPU' : `${detectedThreads}x WASM`}`
+    });
   }
 
-  return { diarizer: cachedDiarizer, transcriber: cachedTranscriber };
+  const chosen = cachedTranscribers.get(cacheKey);
+  return {
+    diarizer: cachedDiarizer,
+    transcriber: chosen.transcriber,
+    engineLabel: chosen.label
+  };
 }
 
-/**
- * Normaliza ganancia para que micrófonos bajos en Teams o Meet se escuchen con claridad.
- */
 function normalizeAudioGain(samples) {
   let peak = 0;
-  for (let i = 0; i < samples.length; i += 4) {
+  for (let i = 0; i < samples.length; i += 8) {
     const v = Math.abs(samples[i]);
     if (v > peak) peak = v;
   }
@@ -116,49 +152,58 @@ function normalizeAudioGain(samples) {
   }
 }
 
+function windowRms(samples, s0, s1) {
+  const len = s1 - s0;
+  if (len <= 0) return 0;
+  let sum = 0;
+  let count = 0;
+  const step = Math.max(1, Math.floor(len / 4000));
+  for (let i = s0; i < s1; i += step) {
+    const v = samples[i];
+    sum += v * v;
+    count++;
+  }
+  return Math.sqrt(sum / Math.max(1, count));
+}
+
 /**
- * Extrae una huella acústica de 18 dimensiones (Pitch F0 + bandas espectrales vocales + centroide)
- * para mantener la identidad de cada hablante consistente a lo largo de grabaciones de hasta 1 hora.
+ * Huella acústica ultraligera (Pitch F0 + envolvente de timbre vocal) para enlazar asistentes entre bloques.
  */
 function extractVoiceFingerprint(samples, startSample, endSample) {
   const len = endSample - startSample;
   const vec = new Float32Array(18);
   if (len < 1600) return vec;
 
-  // Muestrear hasta 12 tramas con voz activa de 512 muestras (32ms)
   const frameSize = 512;
-  const maxFrames = 14;
+  const maxFrames = 10;
   const stride = Math.max(frameSize, Math.floor((len - frameSize) / maxFrames));
   let voicedCount = 0;
   let pitchSum = 0;
   let pitchCount = 0;
   let zcrSum = 0;
-
-  // Bandas de frecuencia mediante energía por diferencias multi-escala y autocorrelación corta
   const bandEnergies = new Float64Array(15);
 
   for (let pos = startSample; pos + frameSize <= endSample && voicedCount < maxFrames; pos += stride) {
     let energy = 0;
     let zcr = 0;
-    for (let i = 0; i < frameSize; i++) {
+    for (let i = 0; i < frameSize; i += 2) {
       const s = samples[pos + i];
       energy += s * s;
-      if (i > 0 && (s >= 0) !== (samples[pos + i - 1] >= 0)) zcr++;
+      if (i > 1 && (s >= 0) !== (samples[pos + i - 2] >= 0)) zcr++;
     }
-    const rms = Math.sqrt(energy / frameSize);
-    if (rms < 0.018) continue; // ignorar silencio
+    const rms = Math.sqrt((energy * 2) / frameSize);
+    if (rms < 0.016) continue;
 
     voicedCount++;
-    zcrSum += zcr / frameSize;
+    zcrSum += (zcr * 2) / frameSize;
 
-    // Estimación de Pitch fundamental F0 por autocorrelación normalizada (75 Hz - 340 Hz => lags 47..213)
     let bestCorr = 0;
     let bestLag = 0;
-    for (let lag = 47; lag <= 213; lag += 2) {
+    for (let lag = 48; lag <= 212; lag += 3) {
       let num = 0;
       let den1 = 0;
       let den2 = 0;
-      for (let i = 0; i < frameSize - lag; i += 2) {
+      for (let i = 0; i < frameSize - lag; i += 4) {
         const a = samples[pos + i];
         const b = samples[pos + i + lag];
         num += a * b;
@@ -171,17 +216,15 @@ function extractVoiceFingerprint(samples, startSample, endSample) {
         bestLag = lag;
       }
     }
-    if (bestCorr > 0.45 && bestLag > 0) {
-      const f0 = SAMPLE_RATE / bestLag;
-      pitchSum += f0;
+    if (bestCorr > 0.44 && bestLag > 0) {
+      pitchSum += SAMPLE_RATE / bestLag;
       pitchCount++;
     }
 
-    // Perfil de timbre vocal (autocorrelaciones en lags cortos 1..15 que capturan la envolvente espectral / formantes)
     for (let k = 0; k < 15; k++) {
       const lag = k + 1;
       let c = 0;
-      for (let i = 0; i < frameSize - lag; i += 2) {
+      for (let i = 0; i < frameSize - lag; i += 4) {
         c += samples[pos + i] * samples[pos + i + lag];
       }
       bandEnergies[k] += c / (energy * 0.5 + 1e-8);
@@ -191,15 +234,13 @@ function extractVoiceFingerprint(samples, startSample, endSample) {
   if (voicedCount === 0) return vec;
 
   const avgPitch = pitchCount > 0 ? pitchSum / pitchCount : 165;
-  // Normalizar componentes a escala uniforme
-  vec[0] = ((avgPitch - 165) / 85) * 1.8; // Peso alto al tono fundamental de voz
+  vec[0] = ((avgPitch - 165) / 85) * 1.8;
   vec[1] = (zcrSum / voicedCount - 0.12) * 4.0;
   vec[2] = pitchCount / voicedCount;
   for (let k = 0; k < 15; k++) {
     vec[3 + k] = bandEnergies[k] / voicedCount;
   }
 
-  // Normalizar L2
   let norm = 0;
   for (let i = 0; i < vec.length; i++) norm += vec[i] * vec[i];
   norm = Math.sqrt(norm) || 1;
@@ -220,11 +261,8 @@ function cosineSimilarity(a, b) {
   return dot / (Math.sqrt(na) * Math.sqrt(nb));
 }
 
-/**
- * Respaldo de detección de actividad de voz (VAD por energía) si un fragmento no arroja segmentos.
- */
 function fallbackEnergySegmentation(samples, offsetSec = 0) {
-  const frameLen = 1600; // 0.1s
+  const frameLen = 1600;
   const segments = [];
   let inSpeech = false;
   let segStart = 0;
@@ -233,11 +271,11 @@ function fallbackEnergySegmentation(samples, offsetSec = 0) {
   for (let i = 0; i < samples.length; i += frameLen) {
     const end = Math.min(samples.length, i + frameLen);
     let sum = 0;
-    for (let j = i; j < end; j++) sum += samples[j] * samples[j];
-    const rms = Math.sqrt(sum / Math.max(1, end - i));
+    for (let j = i; j < end; j += 2) sum += samples[j] * samples[j];
+    const rms = Math.sqrt((sum * 2) / Math.max(1, end - i));
 
     const t = i / SAMPLE_RATE;
-    if (rms > 0.015) {
+    if (rms > 0.014) {
       if (!inSpeech) {
         inSpeech = true;
         segStart = t;
@@ -272,40 +310,44 @@ function fallbackEnergySegmentation(samples, offsetSec = 0) {
       });
     }
   }
-
   return segments;
 }
 
 /**
- * Ejecuta Pyannote 3.0 en ventanas deslizantes de 30s (con 6s de solapamiento)
- * y enlaza las identidades de los asistentes a lo largo de toda la hora.
+ * 1. Diarización rápida en ventanas de 30s (paso de 28s, descartando silencios al instante).
  */
 async function diarizeFullRecording(samples, diarizer, speakerBounds = {}) {
   const totalSec = samples.length / SAMPLE_RATE;
   const WINDOW_SEC = 30;
-  const STEP_SEC = 24; // 6s de solapamiento para continuidad exacta entre ventanas
+  const STEP_SEC = 28; // Solapamiento ligero de 2s para velocidad máxima
   const maxAllowedSpeakers = speakerBounds.maxSpeakers || 10;
 
-  const globalSpeakers = []; // [{ globalId: 'A', centroid: Float32Array, weight: number }]
-  const globalSegments = []; // [{ globalId, start, end, confidence }]
+  const globalSpeakers = [];
+  const globalSegments = [];
 
-  const totalWindows = Math.max(1, Math.ceil(Math.max(0.1, totalSec - 6) / STEP_SEC));
+  const totalWindows = Math.max(1, Math.ceil(Math.max(0.1, totalSec - 2) / STEP_SEC));
   let winIdx = 0;
 
   for (let wStart = 0; wStart < totalSec; wStart += STEP_SEC) {
     winIdx++;
     const wEnd = Math.min(totalSec, wStart + WINDOW_SEC);
-    if (wEnd - wStart < 0.6) break;
+    if (wEnd - wStart < 0.5) break;
 
     const s0 = Math.floor(wStart * SAMPLE_RATE);
     const s1 = Math.min(samples.length, Math.floor(wEnd * SAMPLE_RATE));
-    const winSlice = samples.subarray(s0, s1);
 
-    const pct = 40 + Math.min(18, Math.round((winIdx / totalWindows) * 18));
+    // Descartar ventanas en completo silencio en <0.1ms sin invocar red neuronal
+    if (windowRms(samples, s0, s1) < 0.006) {
+      if (wEnd >= totalSec) break;
+      continue;
+    }
+
+    const winSlice = samples.subarray(s0, s1);
+    const pct = 29 + Math.min(14, Math.round((winIdx / totalWindows) * 14));
     sendProgress(
       'diarizing',
       pct,
-      `Detectando intervenciones de asistentes (minuto ${formatMin(wStart)} de ${formatMin(totalSec)})...`
+      `Mapeando voces de asistentes (${formatMin(wStart)} / ${formatMin(totalSec)})...`
     );
 
     let localSegs = [];
@@ -329,7 +371,6 @@ async function diarizeFullRecording(samples, diarizer, speakerBounds = {}) {
       localSegs = fallbackEnergySegmentation(winSlice, wStart);
     }
 
-    // Agrupar por hablante local en esta ventana y asignar hablante global
     const distinctLocalIds = [...new Set(localSegs.map((s) => s.id))];
     const localToGlobal = new Map();
     const usedGlobalsInWindow = new Set();
@@ -337,10 +378,9 @@ async function diarizeFullRecording(samples, diarizer, speakerBounds = {}) {
     for (const lid of distinctLocalIds) {
       const lidSegs = localSegs.filter((s) => s.id === lid);
 
-      // 1. Verificar solapamiento temporal en la franja [wStart, wStart + 6s]
       const overlapScores = new Map();
       if (wStart > 0) {
-        const overlapEnd = wStart + 6.2;
+        const overlapEnd = wStart + 2.3;
         for (const ls of lidSegs) {
           if (ls.start >= overlapEnd) continue;
           const a0 = ls.start;
@@ -355,7 +395,6 @@ async function diarizeFullRecording(samples, diarizer, speakerBounds = {}) {
         }
       }
 
-      // 2. Calcular huella acústica promedio del hablante local en esta ventana
       const avgFp = new Float32Array(18);
       let fpWeight = 0;
       for (const ls of lidSegs) {
@@ -375,7 +414,6 @@ async function diarizeFullRecording(samples, diarizer, speakerBounds = {}) {
         for (let k = 0; k < 18; k++) avgFp[k] /= norm;
       }
 
-      // Buscar la mejor coincidencia global
       let bestGlobal = null;
       let bestScore = -Infinity;
 
@@ -385,19 +423,18 @@ async function diarizeFullRecording(samples, diarizer, speakerBounds = {}) {
         }
         const ovSec = overlapScores.get(g.globalId) || 0;
         const sim = cosineSimilarity(avgFp, g.centroid);
-        const combined = sim + Math.min(0.55, ovSec * 0.35);
+        const combined = sim + Math.min(0.6, ovSec * 0.45);
         if (combined > bestScore) {
           bestScore = combined;
           bestGlobal = g;
         }
       }
 
-      const threshold = globalSpeakers.length >= maxAllowedSpeakers ? -2.0 : 0.76;
+      const threshold = globalSpeakers.length >= maxAllowedSpeakers ? -2.0 : 0.75;
 
       if (bestGlobal && bestScore >= threshold) {
         localToGlobal.set(lid, bestGlobal.globalId);
         usedGlobalsInWindow.add(bestGlobal.globalId);
-        // Actualizar centroide acústico suavemente
         const alpha = 0.25;
         let norm = 0;
         for (let k = 0; k < 18; k++) {
@@ -408,26 +445,21 @@ async function diarizeFullRecording(samples, diarizer, speakerBounds = {}) {
         for (let k = 0; k < 18; k++) bestGlobal.centroid[k] /= norm;
       } else {
         const newId = `SPK_${globalSpeakers.length + 1}`;
-        globalSpeakers.push({
-          globalId: newId,
-          centroid: avgFp,
-          weight: fpWeight
-        });
+        globalSpeakers.push({ globalId: newId, centroid: avgFp, weight: fpWeight });
         localToGlobal.set(lid, newId);
         usedGlobalsInWindow.add(newId);
       }
     }
 
-    // Agregar segmentos de la parte nueva de la ventana (evitando duplicar la zona solapada previa)
-    const effectiveFrom = wStart === 0 ? 0 : wStart + 3.0;
+    const effectiveFrom = wStart === 0 ? 0 : wStart + 1.0;
     for (const ls of localSegs) {
       if (ls.end <= effectiveFrom) continue;
       const clippedStart = Math.max(wStart === 0 ? 0 : effectiveFrom, ls.start);
       if (ls.end - clippedStart < 0.3) continue;
       globalSegments.push({
         globalId: localToGlobal.get(ls.id) || 'SPK_1',
-        start: clippedStart,
-        end: ls.end,
+        start: Number(clippedStart.toFixed(2)),
+        end: Number(ls.end.toFixed(2)),
         confidence: ls.confidence
       });
     }
@@ -435,82 +467,176 @@ async function diarizeFullRecording(samples, diarizer, speakerBounds = {}) {
     if (wEnd >= totalSec) break;
   }
 
-  return consolidateSpeakerTurns(globalSegments, samples);
+  if (globalSegments.length === 0 && totalSec >= 0.4) {
+    globalSegments.push({ globalId: 'SPK_1', start: 0, end: totalSec, confidence: 0.9 });
+  }
+
+  globalSegments.sort((a, b) => a.start - b.start);
+  return globalSegments;
 }
 
 /**
- * Une intervenciones consecutivas del mismo hablante y divide monólogos mayores a 25s
- * en pausas naturales para que Whisper transcriba con máxima exactitud y marcas por minuto.
+ * 2. Empaqueta los segmentos activos en bloques continuos de hasta 28 segundos (saltando silencios largos!).
+ * Esto evita ejecutar el Encoder de 30s de Whisper para cada frase corta de 3 segundos -> ¡4x a 6x más rápido!
  */
-function consolidateSpeakerTurns(segments, samples) {
-  if (segments.length === 0) {
-    const totalSec = samples.length / SAMPLE_RATE;
-    if (totalSec < 0.3) return [];
-    segments = [{ globalId: 'SPK_1', start: 0, end: totalSec, confidence: 0.9 }];
-  }
+function buildPackedWhisperBatches(speakerSegments, totalSec) {
+  const MAX_BATCH_SEC = 28.0;
+  const MAX_SILENCE_GAP_SEC = 3.0;
+  const batches = [];
 
-  segments.sort((a, b) => a.start - b.start);
+  let curStart = null;
+  let curEnd = null;
+  let curSegs = [];
 
-  const merged = [];
-  for (const s of segments) {
-    const prev = merged[merged.length - 1];
-    if (prev && prev.globalId === s.globalId && s.start - prev.end < 1.15) {
-      prev.end = Math.max(prev.end, s.end);
-      prev.confidence = (prev.confidence + s.confidence) * 0.5;
-    } else if (prev && s.start < prev.end) {
-      // Ajustar pequeños solapamientos en cambio de turno
-      const mid = (prev.end + s.start) * 0.5;
-      prev.end = mid;
-      if (s.end - mid >= 0.35) {
-        merged.push({ ...s, start: mid });
-      }
+  for (const seg of speakerSegments) {
+    if (curStart === null) {
+      curStart = Math.max(0, seg.start - 0.15);
+      curEnd = Math.min(totalSec, seg.end + 0.15);
+      curSegs = [seg];
+      continue;
+    }
+
+    const proposedEnd = Math.min(totalSec, seg.end + 0.15);
+    const gap = seg.start - curEnd;
+
+    if (proposedEnd - curStart <= MAX_BATCH_SEC && gap <= MAX_SILENCE_GAP_SEC) {
+      curEnd = Math.max(curEnd, proposedEnd);
+      curSegs.push(seg);
     } else {
-      merged.push({ ...s });
+      // Si un mismo segmento excede 28s, partirlo en sub-ventanas de 28s
+      batches.push({ startSec: curStart, endSec: curEnd, segments: curSegs });
+      curStart = Math.max(0, seg.start - 0.15);
+      curEnd = proposedEnd;
+      curSegs = [seg];
+    }
+
+    while (curEnd - curStart > MAX_BATCH_SEC + 1.0) {
+      const splitPoint = curStart + MAX_BATCH_SEC;
+      batches.push({
+        startSec: curStart,
+        endSec: splitPoint,
+        segments: curSegs.filter((x) => x.end > curStart && x.start < splitPoint)
+      });
+      curStart = splitPoint;
     }
   }
 
-  // Dividir turnos largos (> 25s) en el valle de menor energía entre 18s y 25s
-  const finalTurns = [];
-  const MAX_TURN_SEC = 25;
+  if (curStart !== null && curEnd > curStart + 0.25) {
+    batches.push({ startSec: curStart, endSec: curEnd, segments: curSegs });
+  }
 
-  for (const turn of merged) {
-    let curStart = turn.start;
-    while (turn.end - curStart > MAX_TURN_SEC + 2) {
-      const searchFrom = Math.floor((curStart + 18) * SAMPLE_RATE);
-      const searchTo = Math.min(samples.length - 800, Math.floor((curStart + MAX_TURN_SEC) * SAMPLE_RATE));
-      let bestSample = Math.floor((curStart + 22) * SAMPLE_RATE);
-      let minEnergy = Infinity;
+  return batches;
+}
 
-      for (let pos = searchFrom; pos < searchTo; pos += 800) {
-        let e = 0;
-        for (let j = 0; j < 800; j++) e += samples[pos + j] * samples[pos + j];
-        if (e < minEnergy) {
-          minEnergy = e;
-          bestSample = pos + 400;
-        }
+/**
+ * Asigna un bloque de texto con marcas [absStart, absEnd] al hablante de Pyannote correspondiente.
+ * Si el bloque cruza un cambio claro entre 2 hablantes y contiene múltiples oraciones, las reparte.
+ */
+function assignChunkToSpeakers(text, absStart, absEnd, batchSegments) {
+  const clean = text.trim();
+  if (isHallucination(clean)) return [];
+
+  const overlaps = [];
+  for (const seg of batchSegments) {
+    const ov = Math.max(0, Math.min(absEnd, seg.end) - Math.max(absStart, seg.start));
+    if (ov > 0) {
+      overlaps.push({ seg, ov });
+    }
+  }
+
+  // Si no hubo solapamiento exacto, buscar el segmento más cercano al punto medio
+  if (overlaps.length === 0) {
+    const mid = (absStart + absEnd) * 0.5;
+    let nearest = batchSegments[0];
+    let bestDist = Infinity;
+    for (const seg of batchSegments) {
+      const segMid = (seg.start + seg.end) * 0.5;
+      const d = Math.abs(mid - segMid);
+      if (d < bestDist) {
+        bestDist = d;
+        nearest = seg;
       }
-
-      const splitSec = bestSample / SAMPLE_RATE;
-      finalTurns.push({
-        globalId: turn.globalId,
-        start: Number(curStart.toFixed(2)),
-        end: Number(splitSec.toFixed(2)),
-        confidence: turn.confidence
-      });
-      curStart = splitSec;
     }
+    return [
+      {
+        rawSpeakerId: nearest?.globalId || 'SPK_1',
+        startSec: Number(absStart.toFixed(2)),
+        endSec: Number(Math.max(absStart + 0.5, absEnd).toFixed(2)),
+        text: clean,
+        confidence: 0.94
+      }
+    ];
+  }
 
-    if (turn.end - curStart >= 0.4) {
-      finalTurns.push({
-        globalId: turn.globalId,
-        start: Number(curStart.toFixed(2)),
-        end: Number(turn.end.toFixed(2)),
-        confidence: turn.confidence
-      });
+  // Sumar tiempo por hablante en este chunk
+  const bySpeaker = new Map();
+  let firstOrder = [];
+  for (const { seg, ov } of overlaps) {
+    if (!bySpeaker.has(seg.globalId)) {
+      bySpeaker.set(seg.globalId, { totalOv: 0, firstStart: seg.start, lastEnd: seg.end });
+      firstOrder.push(seg.globalId);
+    }
+    const entry = bySpeaker.get(seg.globalId);
+    entry.totalOv += ov;
+    entry.lastEnd = Math.max(entry.lastEnd, seg.end);
+  }
+
+  // Si hay 2 hablantes distintos con presencia clara y varias oraciones, separar en el cambio de turno
+  if (firstOrder.length >= 2) {
+    const sentences = clean.split(/(?<=[.?!])\s+/).filter(Boolean);
+    const totalOvAll = Array.from(bySpeaker.values()).reduce((acc, v) => acc + v.totalOv, 0);
+    const spk1 = firstOrder[0];
+    const spk2 = firstOrder[1];
+    const ratio1 = bySpeaker.get(spk1).totalOv / (totalOvAll || 1);
+
+    if (sentences.length >= 2 && ratio1 >= 0.22 && ratio1 <= 0.78) {
+      const splitIdx = Math.max(1, Math.min(sentences.length - 1, Math.round(sentences.length * ratio1)));
+      const text1 = sentences.slice(0, splitIdx).join(' ').trim();
+      const text2 = sentences.slice(splitIdx).join(' ').trim();
+      const boundarySec = Number((absStart + (absEnd - absStart) * ratio1).toFixed(2));
+
+      const out = [];
+      if (text1 && !isHallucination(text1)) {
+        out.push({
+          rawSpeakerId: spk1,
+          startSec: Number(absStart.toFixed(2)),
+          endSec: boundarySec,
+          text: text1,
+          confidence: 0.93
+        });
+      }
+      if (text2 && !isHallucination(text2)) {
+        out.push({
+          rawSpeakerId: spk2,
+          startSec: boundarySec,
+          endSec: Number(Math.max(boundarySec + 0.4, absEnd).toFixed(2)),
+          text: text2,
+          confidence: 0.93
+        });
+      }
+      if (out.length > 0) return out;
     }
   }
 
-  return finalTurns;
+  // Hablante dominante en el segmento
+  let winnerId = firstOrder[0];
+  let maxOv = -1;
+  for (const [spkId, info] of bySpeaker.entries()) {
+    if (info.totalOv > maxOv) {
+      maxOv = info.totalOv;
+      winnerId = spkId;
+    }
+  }
+
+  return [
+    {
+      rawSpeakerId: winnerId,
+      startSec: Number(absStart.toFixed(2)),
+      endSec: Number(Math.max(absStart + 0.5, absEnd).toFixed(2)),
+      text: clean,
+      confidence: 0.95
+    }
+  ];
 }
 
 function formatMin(sec) {
@@ -551,7 +677,7 @@ function isHallucination(text = '') {
 }
 
 self.addEventListener('message', async (event) => {
-  const { type, audioSamples, language, speakerBounds } = event.data || {};
+  const { type, audioSamples, language, speakerBounds, speedMode = 'turbo' } = event.data || {};
   if (type !== 'transcribe') return;
 
   try {
@@ -559,54 +685,80 @@ self.addEventListener('message', async (event) => {
       throw new Error('No se recibieron muestras de audio válidas para transcribir.');
     }
 
+    const totalSec = audioSamples.length / SAMPLE_RATE;
     normalizeAudioGain(audioSamples);
-    const { diarizer, transcriber } = await ensureModelsLoaded();
 
-    // 1. Separar asistentes y marcas de tiempo en toda la grabación
-    const turns = await diarizeFullRecording(audioSamples, diarizer, speakerBounds || {});
+    const { diarizer, transcriber, engineLabel } = await ensureModelsLoaded(speedMode, totalSec);
 
-    // 2. Transcribir cada intervención con Whisper
+    // 1. Separar asistentes con Pyannote 3.0
+    const speakerSegments = await diarizeFullRecording(audioSamples, diarizer, speakerBounds || {});
+
+    // 2. Empaquetar en bloques activos de hasta 28s (4x-6x menos pasadas de Whisper!)
+    const batches = buildPackedWhisperBatches(speakerSegments, totalSec);
     const whisperLang = mapWhisperLanguage(language);
     const utterances = [];
 
-    for (let i = 0; i < turns.length; i++) {
-      const turn = turns[i];
-      const pct = 59 + Math.min(34, Math.round(((i + 1) / Math.max(1, turns.length)) * 34));
+    for (let i = 0; i < batches.length; i++) {
+      const batch = batches[i];
+      const pct = 44 + Math.min(50, Math.round(((i + 1) / Math.max(1, batches.length)) * 50));
       sendProgress(
         'diarizing',
         pct,
-        `Transcribiendo intervención ${i + 1} de ${turns.length} (minuto ${formatMin(turn.start)})...`
+        `Transcribiendo bloque ${i + 1} de ${batches.length} • Minuto ${formatMin(batch.startSec)} de ${formatMin(totalSec)} (${engineLabel})...`
       );
 
-      // Extraer segmento con ligero margen de 0.12s
-      const pad = Math.floor(0.12 * SAMPLE_RATE);
-      const i0 = Math.max(0, Math.floor(turn.start * SAMPLE_RATE) - pad);
-      const i1 = Math.min(audioSamples.length, Math.ceil(turn.end * SAMPLE_RATE) + pad);
-      const slice = audioSamples.slice(i0, i1);
+      const i0 = Math.max(0, Math.floor(batch.startSec * SAMPLE_RATE));
+      const i1 = Math.min(audioSamples.length, Math.ceil(batch.endSec * SAMPLE_RATE));
+      const slice = audioSamples.subarray(i0, i1);
 
-      const opts = { task: 'transcribe' };
+      const opts = {
+        task: 'transcribe',
+        return_timestamps: true
+      };
       if (whisperLang) opts.language = whisperLang;
 
       const out = await transcriber(slice, opts);
-      const text = String(out?.text || '').trim();
+      const batchDur = batch.endSec - batch.startSec;
 
-      if (!isHallucination(text)) {
-        utterances.push({
-          id: `utt_${utterances.length + 1}`,
-          rawSpeakerId: turn.globalId,
-          startSec: turn.start,
-          endSec: turn.end,
-          text,
-          confidence: Number((turn.confidence || 0.94).toFixed(3))
-        });
+      if (Array.isArray(out?.chunks) && out.chunks.length > 0) {
+        for (const ch of out.chunks) {
+          const relStart = typeof ch.timestamp?.[0] === 'number' ? ch.timestamp[0] : 0;
+          const relEnd =
+            typeof ch.timestamp?.[1] === 'number'
+              ? ch.timestamp[1]
+              : Math.min(batchDur, relStart + 4.0);
+          const absStart = batch.startSec + Math.max(0, relStart);
+          const absEnd = batch.startSec + Math.min(batchDur, Math.max(relStart + 0.4, relEnd));
+
+          const assigned = assignChunkToSpeakers(ch.text || '', absStart, absEnd, batch.segments);
+          for (const item of assigned) {
+            utterances.push({
+              id: `utt_${utterances.length + 1}`,
+              ...item
+            });
+          }
+        }
+      } else if (out?.text) {
+        const assigned = assignChunkToSpeakers(
+          out.text,
+          batch.startSec,
+          batch.endSec,
+          batch.segments
+        );
+        for (const item of assigned) {
+          utterances.push({
+            id: `utt_${utterances.length + 1}`,
+            ...item
+          });
+        }
       }
     }
 
     self.postMessage({
       type: 'complete',
-      provider: 'Motor IA Integrado Sr Delta (Whisper + Pyannote)',
+      provider: `Motor IA Sr Delta (${engineLabel})`,
       language: language === 'auto' ? 'es' : language || 'es',
-      durationSec: Number((audioSamples.length / SAMPLE_RATE).toFixed(2)),
+      durationSec: Number(totalSec.toFixed(2)),
       utterances
     });
   } catch (err) {

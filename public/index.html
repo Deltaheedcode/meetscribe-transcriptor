@@ -175,6 +175,14 @@
                 </div>
 
                 <div class="form-group full-width">
+                  <label for="selectSpeedMode">Velocidad del motor IA</label>
+                  <select id="selectSpeedMode">
+                    <option value="turbo" selected>Turbo Ultrarrápido (Recomendado para reuniones de hasta 1 hora)</option>
+                    <option value="precision">Alta Precisión (Ideal para reuniones cortas)</option>
+                  </select>
+                </div>
+
+                <div class="form-group full-width">
                   <label for="inputKnownAttendees">
                     Nombres de asistentes conocidos <span class="optional-tag">(Opcional)</span>
                   </label>
@@ -264,10 +272,10 @@
             </div>
 
             <div class="pipeline-steps">
-              <div id="stepUpload" class="pipe-step active">1. Subida segura</div>
-              <div id="stepAudio" class="pipe-step">2. Extracción FFmpeg</div>
-              <div id="stepDiarize" class="pipe-step">3. Diarización de voces</div>
-              <div id="stepPdf" class="pipe-step">4. Reporte y Auto-PDF</div>
+              <div id="stepUpload" class="pipe-step active">1. Lectura directa</div>
+              <div id="stepAudio" class="pipe-step">2. Ondas 16kHz</div>
+              <div id="stepDiarize" class="pipe-step">3. Diarización + Voz Turbo</div>
+              <div id="stepPdf" class="pipe-step">4. Entrega Auto-PDF</div>
             </div>
           </div>
         </section>

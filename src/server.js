@@ -74,8 +74,14 @@ function getEffectiveProvider(preferredProvider = 'auto', headerKey = '', header
   return { provider: null, apiKey: null };
 }
 
-// Middlewares
-app.use(express.json({ limit: '10mb' }));
+// Middlewares: habilitar aislamiento Cross-Origin credentialless para activar
+// WebAssembly SIMD Multi-Hilo (SharedArrayBuffer) en todos los núcleos de CPU
+app.use((req, res, next) => {
+  res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
+  res.setHeader('Cross-Origin-Embedder-Policy', 'credentialless');
+  next();
+});
+app.use(express.json({ limit: '25mb' }));
 app.use(express.static(path.join(__dirname, '..', 'public')));
 
 // Multer para subidas directas multipart (además de subida por chunks para archivos >100MB)
@@ -499,52 +505,108 @@ app.get('/api/jobs/:id', (req, res) => {
   });
 });
 
-// Recibe las intervenciones transcritas por el Motor IA Integrado y construye el reporte + PDF
+// Construye y devuelve el reporte integral de forma 100% SIN ESTADO (nunca falla aunque Render
+// haya reiniciado el contenedor tras 15+ min de inactividad).
+function buildAndStoreCompletedJob(jobIdInput, body = {}, existingJob = null) {
+  const finalId = jobIdInput || crypto.randomUUID();
+  const {
+    utterances = [],
+    durationSec = 0,
+    language,
+    provider,
+    title,
+    originalFilename,
+    platform,
+    knownAttendees
+  } = body;
+
+  const effOriginalName =
+    originalFilename || existingJob?.originalFilename || 'Grabacion_Reunion.mp4';
+  const effTitle = title || existingJob?.title || '';
+  const effPlatform =
+    platform || existingJob?.platform || detectPlatform(effOriginalName);
+  const effLang = language || existingJob?.language || 'es';
+  const rawKnown =
+    knownAttendees !== undefined ? knownAttendees : existingJob?.knownAttendees || '';
+
+  const attendeesHint = Array.isArray(rawKnown)
+    ? rawKnown.map((s) => String(s).trim()).filter(Boolean)
+    : String(rawKnown || '')
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+
+  const effDuration = Math.max(
+    Number(durationSec) || 0,
+    Number(existingJob?.durationSec) || 0
+  );
+
+  const safeUtterances =
+    Array.isArray(utterances) && utterances.length > 0
+      ? utterances
+      : [
+          {
+            id: 'utt_1',
+            rawSpeakerId: 'SPK_1',
+            startSec: 0,
+            endSec: Math.max(1, effDuration || 1),
+            text: '(No se detectó voz audible clara en la grabación)',
+            confidence: 0.5
+          }
+        ];
+
+  const report = buildIntegralMeetingReport({
+    title: effTitle,
+    originalFilename: effOriginalName,
+    platform: effPlatform,
+    provider: provider || 'Motor IA Integrado Sr Delta',
+    language: effLang,
+    durationSec: effDuration,
+    rawUtterances: safeUtterances,
+    knownAttendees: attendeesHint
+  });
+
+  const savedJob = {
+    ...(existingJob || {}),
+    id: finalId,
+    mode: existingJob?.mode || 'integrated',
+    status: 'completed',
+    stage: 'completed',
+    progress: 100,
+    detail: '¡Transcripción completada! Exportando PDF automáticamente...',
+    createdAtMs: existingJob?.createdAtMs || Date.now(),
+    title: report.title,
+    originalFilename: effOriginalName,
+    platform: effPlatform,
+    language: effLang,
+    durationSec: report.durationSec,
+    rawUtterances: safeUtterances,
+    report,
+    error: null
+  };
+
+  jobs.set(finalId, savedJob);
+  return savedJob;
+}
+
+// Endpoint sin estado directo (nunca arroja "Trabajo no encontrado")
+app.post('/api/report/complete', (req, res) => {
+  try {
+    const requestedId = req.body?.jobId || crypto.randomUUID();
+    const existing = jobs.get(requestedId) || null;
+    const saved = buildAndStoreCompletedJob(requestedId, req.body || {}, existing);
+    res.json({ ok: true, jobId: saved.id, report: saved.report });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Compatibilidad con /api/jobs/:id/finalize (auto-recrea el trabajo si Render se reinició)
 app.post('/api/jobs/:id/finalize', (req, res) => {
   try {
-    const job = jobs.get(req.params.id);
-    if (!job) {
-      return res.status(404).json({ error: 'Trabajo no encontrado.' });
-    }
-
-    const { utterances = [], durationSec = 0, language, provider } = req.body || {};
-    const attendeesHint = String(job.knownAttendees || '')
-      .split(',')
-      .map((s) => s.trim())
-      .filter(Boolean);
-
-    const safeUtterances =
-      Array.isArray(utterances) && utterances.length > 0
-        ? utterances
-        : [
-            {
-              id: 'utt_1',
-              rawSpeakerId: 'SPK_1',
-              startSec: 0,
-              endSec: Math.max(1, Number(durationSec) || Number(job.durationSec) || 1),
-              text: '(No se detectó voz audible clara en la grabación)',
-              confidence: 0.5
-            }
-          ];
-
-    job.rawUtterances = safeUtterances;
-    job.report = buildIntegralMeetingReport({
-      title: job.title,
-      originalFilename: job.originalFilename,
-      platform: job.platform,
-      provider: provider || 'Motor IA Integrado Sr Delta',
-      language: language || job.language || 'es',
-      durationSec: Math.max(Number(durationSec) || 0, Number(job.durationSec) || 0),
-      rawUtterances: safeUtterances,
-      knownAttendees: attendeesHint
-    });
-
-    job.status = 'completed';
-    job.stage = 'completed';
-    job.progress = 100;
-    job.detail = '¡Transcripción completada! Exportando PDF automáticamente...';
-
-    res.json({ ok: true, report: job.report });
+    const existing = jobs.get(req.params.id) || null;
+    const saved = buildAndStoreCompletedJob(req.params.id, req.body || {}, existing);
+    res.json({ ok: true, jobId: saved.id, report: saved.report });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -560,14 +622,38 @@ app.get('/api/jobs/:id/audio', (req, res) => {
   res.sendFile(job.audioPath);
 });
 
-// Actualizar nombres o colores de asistentes y recalcular todo el reporte + PDF al instante
+// Actualizar nombres o colores de asistentes (también soporta reconstrucción sin estado)
 app.patch('/api/jobs/:id/speakers', (req, res) => {
-  const job = jobs.get(req.params.id);
+  const { speakers, title, fallbackReport, fallbackUtterances } = req.body || {};
+  let job = jobs.get(req.params.id);
+
+  if ((!job || !job.report) && fallbackReport) {
+    const rawUtts =
+      Array.isArray(fallbackUtterances) && fallbackUtterances.length > 0
+        ? fallbackUtterances
+        : (fallbackReport.timeline || []).map((t, i) => ({
+            id: `utt_${i + 1}`,
+            rawSpeakerId: t.speakerId,
+            startSec: t.startSec,
+            endSec: t.endSec,
+            text: t.text,
+            confidence: t.confidence || 0.95
+          }));
+    job = buildAndStoreCompletedJob(req.params.id, {
+      title: fallbackReport.title,
+      originalFilename: fallbackReport.originalFilename,
+      platform: fallbackReport.platform,
+      provider: fallbackReport.provider,
+      language: (fallbackReport.language || 'es').toLowerCase(),
+      durationSec: fallbackReport.durationSec,
+      utterances: rawUtts
+    });
+  }
+
   if (!job || !job.report) {
     return res.status(404).json({ error: 'Transcripción no encontrada.' });
   }
 
-  const { speakers, title } = req.body || {};
   job.report = buildIntegralMeetingReport({
     title: title || job.report.title,
     originalFilename: job.report.originalFilename,
@@ -580,6 +666,33 @@ app.patch('/api/jobs/:id/speakers', (req, res) => {
   });
 
   res.json({ ok: true, report: job.report });
+});
+
+// Generador de PDF 100% SIN ESTADO (recibe el objeto report directamente y devuelve el PDF siempre)
+app.post('/api/report/pdf', async (req, res) => {
+  const report = req.body?.report;
+  if (!report || !Array.isArray(report.timeline)) {
+    return res.status(400).json({ error: 'Datos de reporte inválidos para generar el PDF.' });
+  }
+
+  const safeSlug =
+    (report.title || 'transcripcion')
+      .replace(/[^a-zA-Z0-9áéíóúñÁÉÍÓÚÑ_-]+/g, '_')
+      .replace(/^_+|_+$/g, '')
+      .slice(0, 60) || 'Transcripcion_Reunion';
+
+  const asciiFilename = safeSlug.normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+
+  res.setHeader('Content-Type', 'application/pdf');
+  res.setHeader('Content-Disposition', `attachment; filename="SrDelta_${asciiFilename}.pdf"`);
+
+  try {
+    await streamMeetingPdf(report, res);
+  } catch (err) {
+    if (!res.headersSent) {
+      res.status(500).json({ error: `Error generando PDF: ${err.message}` });
+    }
+  }
 });
 
 // Descarga directa del PDF integral coloreado

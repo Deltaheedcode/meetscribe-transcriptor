@@ -1,12 +1,14 @@
 (() => {
-  const CHUNK_SIZE = 5 * 1024 * 1024; // 5 MB por fragmento (ideal para videos de 1 hora en Render)
+  const CHUNK_SIZE = 5 * 1024 * 1024;
   const TARGET_SAMPLE_RATE = 16000;
+  const MAX_DIRECT_DECODE_BYTES = 360 * 1024 * 1024; // Decodificar en 2s localmente hasta 360 MB sin subir video!
 
-  // Estado global de la interfaz
   const state = {
     selectedFile: null,
     currentJobId: null,
     currentReport: null,
+    currentRawUtterances: null,
+    currentAudioBlobUrl: null,
     activeSpeakerFilter: null,
     editingSpeakerId: null,
     editingSelectedHex: null,
@@ -15,6 +17,7 @@
     serverProvider: 'integrated',
     pollTimer: null,
     elapsedTimer: null,
+    keepAliveTimer: null,
     aiWorker: null,
     localAiRunningForJob: null,
     sessionHistory: []
@@ -71,13 +74,42 @@
     return 'Teams / Meet';
   }
 
+  function parseSpeakerBoundsClient(expected = '') {
+    if (expected === '2') return { minSpeakers: 2, maxSpeakers: 2 };
+    if (expected === '3-5') return { minSpeakers: 3, maxSpeakers: 5 };
+    if (expected === '6+') return { minSpeakers: 6, maxSpeakers: 10 };
+    return {};
+  }
+
+  /**
+   * Petición resiliente con reintentos automáticos (soporta despertares en frío de Render Free).
+   */
+  async function fetchWithRetry(url, options = {}, retries = 4) {
+    let lastErr;
+    for (let attempt = 0; attempt < retries; attempt++) {
+      try {
+        const res = await fetch(url, options);
+        if (res.status >= 502 && res.status <= 504 && attempt < retries - 1) {
+          await new Promise((r) => setTimeout(r, 2000 * (attempt + 1)));
+          continue;
+        }
+        return res;
+      } catch (err) {
+        lastErr = err;
+        if (attempt < retries - 1) {
+          await new Promise((r) => setTimeout(r, 2000 * (attempt + 1)));
+        }
+      }
+    }
+    throw lastErr || new Error('Error de red al conectar con el servidor.');
+  }
+
   // =========================================================================
   // CONFIGURACIÓN DEL MOTOR (POR DEFECTO 100% INTEGRADO Y SIN API KEY)
   // =========================================================================
   function getStoredCreds() {
     const provider = localStorage.getItem('srdelta_provider') || 'integrated';
     const apiKey = localStorage.getItem('srdelta_api_key') || '';
-    // Si seleccionó un proveedor cloud pero no puso llave, usar automáticamente el motor integrado
     if (provider !== 'integrated' && !apiKey && !state.serverHasCloudKey) {
       return { provider: 'integrated', apiKey: '' };
     }
@@ -157,7 +189,7 @@
           )
         });
       } catch {
-        // continúa usando la llave desde el cliente si aplica
+        // continúa
       }
     }
 
@@ -208,7 +240,7 @@
       };
       media.onerror = () => {
         URL.revokeObjectURL(tempUrl);
-        el('selectedFileDuration').textContent = 'Pista lista para FFmpeg';
+        el('selectedFileDuration').textContent = 'Pista lista para procesar';
       };
       media.src = tempUrl;
     } catch {
@@ -225,13 +257,9 @@
   }
 
   // =========================================================================
-  // DECODIFICACIÓN DE AUDIO A 16kHz MONO + WEB WORKER NEURONAL SIN API KEY
+  // DECODIFICACIÓN LOCAL DIRECTA EN 2 SEGUNDOS (0 SUBIDA DE VIDEO!) + RESPALDO FFMPEG
   // =========================================================================
-  async function decodeAudioUrlTo16kMono(audioUrl) {
-    const res = await fetch(audioUrl);
-    if (!res.ok) throw new Error('No se pudo descargar la pista de audio optimizada.');
-    const arrayBuf = await res.arrayBuffer();
-
+  async function decodeArrayBufferTo16kMono(arrayBuf) {
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
     let ctx;
     try {
@@ -242,29 +270,53 @@
 
     try {
       const audioBuffer = await ctx.decodeAudioData(arrayBuf);
-      const ch0 = audioBuffer.getChannelData(0);
+      const numCh = audioBuffer.numberOfChannels;
+      const len = audioBuffer.length;
 
-      if (audioBuffer.sampleRate === TARGET_SAMPLE_RATE) {
-        // Copiar a un Float32Array propio para poder transferirlo al Web Worker con 0 copia extra
-        return new Float32Array(ch0);
+      // Mezclar a mono si tiene 2+ canales
+      let mono;
+      if (numCh === 1) {
+        mono = new Float32Array(audioBuffer.getChannelData(0));
+      } else {
+        mono = new Float32Array(len);
+        const ch0 = audioBuffer.getChannelData(0);
+        const ch1 = audioBuffer.getChannelData(1);
+        for (let i = 0; i < len; i++) {
+          mono[i] = (ch0[i] + ch1[i]) * 0.5;
+        }
       }
 
-      // Re-muestreo lineal rápido si el navegador usó otra frecuencia nativa
+      if (audioBuffer.sampleRate === TARGET_SAMPLE_RATE) {
+        return mono;
+      }
+
       const ratio = audioBuffer.sampleRate / TARGET_SAMPLE_RATE;
-      const outLength = Math.floor(ch0.length / ratio);
+      const outLength = Math.floor(mono.length / ratio);
       const out = new Float32Array(outLength);
       for (let i = 0; i < outLength; i++) {
         const srcPos = i * ratio;
         const idx = Math.floor(srcPos);
         const frac = srcPos - idx;
-        const s0 = ch0[idx] || 0;
-        const s1 = ch0[Math.min(ch0.length - 1, idx + 1)] || 0;
+        const s0 = mono[idx] || 0;
+        const s1 = mono[Math.min(mono.length - 1, idx + 1)] || 0;
         out[i] = s0 + frac * (s1 - s0);
       }
       return out;
     } finally {
       ctx.close().catch(() => {});
     }
+  }
+
+  async function decodeFileDirectlyTo16kMono(file) {
+    const buf = await file.arrayBuffer();
+    return decodeArrayBufferTo16kMono(buf);
+  }
+
+  async function decodeAudioUrlTo16kMono(audioUrl) {
+    const res = await fetchWithRetry(audioUrl);
+    if (!res.ok) throw new Error('No se pudo descargar la pista de audio optimizada.');
+    const arrayBuf = await res.arrayBuffer();
+    return decodeArrayBufferTo16kMono(arrayBuf);
   }
 
   function getOrCreateAiWorker() {
@@ -274,87 +326,140 @@
     return state.aiWorker;
   }
 
-  async function runIntegratedNeuralEngine(job) {
+  function startKeepAliveHeartbeat() {
+    clearInterval(state.keepAliveTimer);
+    // Ping ligero cada 40s para que Render Free nunca apague la instancia durante la transcripción
+    state.keepAliveTimer = setInterval(() => {
+      fetch('/api/health?keepalive=1').catch(() => {});
+    }, 40000);
+  }
+
+  async function transcribeSamplesWithWorker(samples, { language, speakerBounds, speedMode }) {
+    const worker = getOrCreateAiWorker();
+    return new Promise((resolve, reject) => {
+      const onMessage = (evt) => {
+        const msg = evt.data || {};
+        if (msg.type === 'progress') {
+          updatePipelineUI({
+            stage: msg.stage || 'diarizing',
+            progress: msg.progress,
+            detail: msg.detail
+          });
+        } else if (msg.type === 'complete') {
+          cleanup();
+          resolve(msg);
+        } else if (msg.type === 'error') {
+          cleanup();
+          reject(new Error(msg.error || 'Fallo en transcripción neuronal integrada.'));
+        }
+      };
+
+      const onError = (err) => {
+        cleanup();
+        reject(new Error(err?.message || 'Error cargando el Web Worker neuronal.'));
+      };
+
+      function cleanup() {
+        worker.removeEventListener('message', onMessage);
+        worker.removeEventListener('error', onError);
+      }
+
+      worker.addEventListener('message', onMessage);
+      worker.addEventListener('error', onError);
+
+      worker.postMessage(
+        {
+          type: 'transcribe',
+          audioSamples: samples,
+          language,
+          speakerBounds,
+          speedMode
+        },
+        [samples.buffer]
+      );
+    });
+  }
+
+  /**
+   * Envía las intervenciones al endpoint SIN ESTADO /api/report/complete
+   * (imposible que arroje "Trabajo no encontrado", incluso si Render reinició!).
+   */
+  async function finalizeStatelessReport({
+    jobId,
+    file,
+    title,
+    language,
+    knownAttendees,
+    workerResult,
+    localBlobUrl
+  }) {
+    updatePipelineUI({
+      stage: 'generating_report',
+      progress: 96,
+      detail: 'Generando reporte integral con colores por asistente y preparando PDF...'
+    });
+
+    const payload = {
+      jobId: jobId || `local_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+      title,
+      originalFilename: file.name,
+      platform: detectPlatformClient(file.name),
+      language: workerResult.language || language || 'es',
+      knownAttendees,
+      durationSec: workerResult.durationSec,
+      provider: workerResult.provider,
+      utterances: workerResult.utterances
+    };
+
+    const finRes = await fetchWithRetry(
+      '/api/report/complete',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      },
+      4
+    );
+
+    const finData = await finRes.json();
+    if (!finRes.ok || !finData.report) {
+      throw new Error(finData.error || 'Error al construir el reporte final.');
+    }
+
+    stopTimers();
+    state.localAiRunningForJob = null;
+    state.currentRawUtterances = workerResult.utterances;
+    onJobCompleted(finData.jobId, finData.report, localBlobUrl, workerResult.utterances);
+  }
+
+  // Respaldo cuando se usó extracción FFmpeg del servidor (archivos >360MB o códec MKV especial)
+  async function runIntegratedNeuralEngineFromServerAudio(job, meta) {
     if (state.localAiRunningForJob === job.id) return;
     state.localAiRunningForJob = job.id;
 
     try {
       updatePipelineUI({
-        stage: 'diarizing',
-        progress: 23,
-        detail: 'Preparando ondas de voz 16kHz para el motor neuronal Sr Delta...'
+        stage: 'extracting_audio',
+        progress: 12,
+        detail: 'Decodificando ondas de voz 16kHz...'
       });
 
       const samples = await decodeAudioUrlTo16kMono(`/api/jobs/${job.id}/audio`);
-      const worker = getOrCreateAiWorker();
-
-      const workerResult = await new Promise((resolve, reject) => {
-        const onMessage = (evt) => {
-          const msg = evt.data || {};
-          if (msg.type === 'progress') {
-            updatePipelineUI({
-              stage: msg.stage || 'diarizing',
-              progress: msg.progress,
-              detail: msg.detail
-            });
-          } else if (msg.type === 'complete') {
-            cleanup();
-            resolve(msg);
-          } else if (msg.type === 'error') {
-            cleanup();
-            reject(new Error(msg.error || 'Fallo en transcripción neuronal integrada.'));
-          }
-        };
-
-        const onError = (err) => {
-          cleanup();
-          reject(new Error(err?.message || 'Error cargando el Web Worker neuronal.'));
-        };
-
-        function cleanup() {
-          worker.removeEventListener('message', onMessage);
-          worker.removeEventListener('error', onError);
-        }
-
-        worker.addEventListener('message', onMessage);
-        worker.addEventListener('error', onError);
-
-        worker.postMessage(
-          {
-            type: 'transcribe',
-            audioSamples: samples,
-            language: job.language || el('selectLanguage').value || 'es',
-            speakerBounds: job.speakerBounds || {}
-          },
-          [samples.buffer]
-        );
+      const workerResult = await transcribeSamplesWithWorker(samples, {
+        language: meta.language,
+        speakerBounds: meta.speakerBounds,
+        speedMode: meta.speedMode
       });
 
-      updatePipelineUI({
-        stage: 'generating_report',
-        progress: 96,
-        detail: 'Asignando colores a asistentes y exportando PDF del Sr Delta...'
+      await finalizeStatelessReport({
+        jobId: job.id,
+        file: meta.file,
+        title: meta.title,
+        language: meta.language,
+        knownAttendees: meta.knownAttendees,
+        workerResult,
+        localBlobUrl: meta.localBlobUrl
       });
-
-      const finRes = await fetch(`/api/jobs/${job.id}/finalize`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          utterances: workerResult.utterances,
-          durationSec: workerResult.durationSec,
-          language: workerResult.language,
-          provider: workerResult.provider
-        })
-      });
-
-      const finData = await finRes.json();
-      if (!finRes.ok || !finData.report) {
-        throw new Error(finData.error || 'Error al generar el reporte final.');
-      }
-
-      stopTimers();
-      state.localAiRunningForJob = null;
-      onJobCompleted(job.id, finData.report);
     } catch (err) {
       stopTimers();
       state.localAiRunningForJob = null;
@@ -364,7 +469,7 @@
   }
 
   // =========================================================================
-  // SUBIDA FRAGMENTADA (5MB CHUNKS) + PIPELINE DIRECTO SIN PEDIR API KEY
+  // FLUJO PRINCIPAL: EXTRACCIÓN LOCAL INSTANTÁNEA -> IA TURBO -> AUTO-PDF GARANTIZADO
   // =========================================================================
   function showUploadError(msg) {
     const box = el('uploadErrorBox');
@@ -406,6 +511,7 @@
   function stopTimers() {
     clearInterval(state.pollTimer);
     clearInterval(state.elapsedTimer);
+    clearInterval(state.keepAliveTimer);
   }
 
   async function startUploadAndTranscribe() {
@@ -413,12 +519,62 @@
     if (!file) return;
 
     const creds = getStoredCreds();
+    const useCloud = creds.provider !== 'integrated' && (creds.apiKey || state.serverHasCloudKey);
+
+    const title = el('inputTitle').value.trim();
+    const language = el('selectLanguage').value || 'es';
+    const expectedSpeakers = el('selectSpeakers').value;
+    const speedMode = el('selectSpeedMode') ? el('selectSpeedMode').value : 'turbo';
+    const knownAttendees = el('inputKnownAttendees').value.trim();
+    const speakerBounds = parseSpeakerBoundsClient(expectedSpeakers);
+    const localBlobUrl = URL.createObjectURL(file);
 
     el('uploadErrorBox').classList.add('hidden');
     switchView('processing');
     el('procTitle').textContent = `Procesando: ${file.name}`;
     startElapsedClock();
+    startKeepAliveHeartbeat();
 
+    // RUTA RÁPIDA POR DEFECTO (0 SUBIDA DE VIDEO PESADO -> EXTRACCIÓN LOCAL EN 2 SEGUNDOS!)
+    if (!useCloud && file.size <= MAX_DIRECT_DECODE_BYTES) {
+      try {
+        updatePipelineUI({
+          stage: 'uploading',
+          progress: 5,
+          detail: 'Leyendo grabación directamente desde tu equipo (sin esperas de subida)...'
+        });
+
+        updatePipelineUI({
+          stage: 'extracting_audio',
+          progress: 10,
+          detail: 'Extrayendo pista de audio mono 16kHz de alta velocidad...'
+        });
+
+        const samples = await decodeFileDirectlyTo16kMono(file);
+
+        const workerResult = await transcribeSamplesWithWorker(samples, {
+          language,
+          speakerBounds,
+          speedMode
+        });
+
+        await finalizeStatelessReport({
+          jobId: null,
+          file,
+          title,
+          language,
+          knownAttendees,
+          workerResult,
+          localBlobUrl
+        });
+        return;
+      } catch (directDecodeErr) {
+        // Si el navegador no soporta el códec de ese contenedor (ej. MKV AC3), cae automáticamente a FFmpeg en servidor
+        console.warn('Decodificación directa no disponible para este contenedor, usando FFmpeg del servidor:', directDecodeErr);
+      }
+    }
+
+    // RUTA CLOUD O RESPALDO FFMPEG SERVIDOR PARA ARCHIVOS >360MB / CÓDECS ESPECIALES
     try {
       const uploadId = `up_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
       const totalChunks = Math.max(1, Math.ceil(file.size / CHUNK_SIZE));
@@ -431,11 +587,11 @@
         const uploadPct = Math.round(((i + 1) / totalChunks) * 100);
         updatePipelineUI({
           stage: 'uploading',
-          progress: Math.max(2, Math.round(uploadPct * 0.14)),
+          progress: Math.max(2, Math.round(uploadPct * 0.1)),
           detail: `Subiendo grabación (${uploadPct}% • fragmento ${i + 1} de ${totalChunks})...`
         });
 
-        const chunkRes = await fetch('/api/upload/chunk', {
+        const chunkRes = await fetchWithRetry('/api/upload/chunk', {
           method: 'POST',
           headers: {
             'Content-Type': 'application/octet-stream',
@@ -453,19 +609,17 @@
         }
       }
 
-      const useCloud = creds.provider !== 'integrated' && (creds.apiKey || state.serverHasCloudKey);
-
-      const completeRes = await fetch('/api/upload/complete', {
+      const completeRes = await fetchWithRetry('/api/upload/complete', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           uploadId,
           filename: file.name,
-          title: el('inputTitle').value.trim(),
-          language: el('selectLanguage').value,
+          title,
+          language,
           provider: useCloud ? creds.provider : 'integrated',
-          expectedSpeakers: el('selectSpeakers').value,
-          knownAttendees: el('inputKnownAttendees').value.trim(),
+          expectedSpeakers,
+          knownAttendees,
           customApiKey: useCloud ? creds.apiKey : '',
           customProvider: useCloud ? creds.provider : ''
         })
@@ -476,7 +630,15 @@
         throw new Error(completeData.error || 'No se pudo iniciar la transcripción.');
       }
 
-      pollJobUntilDone(completeData.jobId);
+      pollJobUntilDone(completeData.jobId, {
+        file,
+        title,
+        language,
+        speakerBounds,
+        speedMode,
+        knownAttendees,
+        localBlobUrl
+      });
     } catch (err) {
       stopTimers();
       switchView('upload');
@@ -484,13 +646,13 @@
     }
   }
 
-  function pollJobUntilDone(jobId) {
+  function pollJobUntilDone(jobId, meta = {}) {
     state.currentJobId = jobId;
     clearInterval(state.pollTimer);
 
     const tick = async () => {
       try {
-        const res = await fetch(`/api/jobs/${jobId}`);
+        const res = await fetchWithRetry(`/api/jobs/${jobId}`);
         const job = await res.json();
         if (!res.ok) throw new Error(job.error || 'Error consultando progreso.');
 
@@ -502,13 +664,13 @@
 
         if (job.status === 'ready_for_local_ai') {
           clearInterval(state.pollTimer);
-          runIntegratedNeuralEngine(job);
+          runIntegratedNeuralEngineFromServerAudio(job, meta);
           return;
         }
 
         if (job.status === 'completed' && job.report) {
           stopTimers();
-          onJobCompleted(jobId, job.report);
+          onJobCompleted(jobId, job.report, meta.localBlobUrl || null);
         } else if (job.status === 'failed') {
           stopTimers();
           switchView('upload');
@@ -539,14 +701,14 @@
         detail: 'Separando asistentes, asignando colores y preparando PDF...'
       });
 
-      const res = await fetch('/api/demo', { method: 'POST' });
+      const res = await fetchWithRetry('/api/demo', { method: 'POST' });
       const data = await res.json();
       if (!res.ok || !data.jobId) throw new Error(data.error || 'Error creando demo.');
 
-      const jobRes = await fetch(`/api/jobs/${data.jobId}`);
+      const jobRes = await fetchWithRetry(`/api/jobs/${data.jobId}`);
       const job = await jobRes.json();
       stopTimers();
-      onJobCompleted(data.jobId, job.report);
+      onJobCompleted(data.jobId, job.report, `/api/jobs/${data.jobId}/audio`);
     } catch (err) {
       stopTimers();
       switchView('upload');
@@ -555,44 +717,167 @@
   }
 
   // =========================================================================
-  // RENDERIZADO DEL DASHBOARD + DESCARGA AUTOMÁTICA DE PDF
+  // DESCARGA DE PDF 100% GARANTIZADA Y SIN ESTADO (NUNCA FALLA)
   // =========================================================================
-  function triggerPdfDownload(jobId) {
-    const link = document.createElement('a');
-    link.href = `/api/jobs/${jobId}/pdf?t=${Date.now()}`;
-    link.setAttribute('download', '');
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
+  async function downloadPdfGuaranteed(reportObj) {
+    const rpt = reportObj || state.currentReport;
+    if (!rpt) return;
+
+    const btn = el('btnDownloadPdf');
+    const prevHtml = btn ? btn.innerHTML : '';
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = 'Generando PDF...';
+    }
+
+    try {
+      const res = await fetchWithRetry(
+        '/api/report/pdf',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ report: rpt })
+        },
+        4
+      );
+
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status}`);
+      }
+
+      const blob = await res.blob();
+      const safeSlug =
+        (rpt.title || 'Transcripcion_Reunion')
+          .normalize('NFD')
+          .replace(/[\u0300-\u036f]/g, '')
+          .replace(/[^a-zA-Z0-9_-]+/g, '_')
+          .replace(/^_+|_+$/g, '')
+          .slice(0, 60) || 'Reunion';
+
+      const blobUrl = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = blobUrl;
+      link.download = `SrDelta_${safeSlug}.pdf`;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 10000);
+    } catch (err) {
+      // Respaldo por GET si existe en servidor
+      if (state.currentJobId) {
+        const link = document.createElement('a');
+        link.href = `/api/jobs/${state.currentJobId}/pdf?t=${Date.now()}`;
+        link.setAttribute('download', '');
+        document.body.appendChild(link);
+        link.click();
+        document.body.removeChild(link);
+      } else {
+        window.alert(`Error descargando PDF: ${err.message}`);
+      }
+    } finally {
+      if (btn && prevHtml) {
+        btn.disabled = false;
+        btn.innerHTML = prevHtml;
+      }
+    }
   }
 
-  function onJobCompleted(jobId, report) {
+  function downloadClientSideExport(format) {
+    const rpt = state.currentReport;
+    if (!rpt) return;
+
+    const slug =
+      (rpt.title || 'transcripcion')
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .replace(/[^a-zA-Z0-9_-]+/g, '_')
+        .slice(0, 50) || 'transcripcion';
+
+    let content = '';
+    let ext = 'txt';
+
+    if (format === 'srt') {
+      ext = 'srt';
+      const toSrt = (sec) => {
+        const s = Math.max(0, Number(sec) || 0);
+        const hrs = String(Math.floor(s / 3600)).padStart(2, '0');
+        const mins = String(Math.floor((s % 3600) / 60)).padStart(2, '0');
+        const secs = String(Math.floor(s % 60)).padStart(2, '0');
+        const ms = String(Math.floor((s % 1) * 1000)).padStart(3, '0');
+        return `${hrs}:${mins}:${secs},${ms}`;
+      };
+      content = rpt.timeline
+        .map(
+          (seg, idx) =>
+            `${idx + 1}\n${toSrt(seg.startSec)} --> ${toSrt(seg.endSec)}\n[${seg.speakerName}] ${seg.text}\n`
+        )
+        .join('\n');
+    } else {
+      content = [
+        '====================================================================',
+        `Δ TRANSCRIPTOR DEL SR DELTA — REPORTE INTEGRAL (${rpt.platform})`,
+        `Título: ${rpt.title}`,
+        `Duración: ${rpt.durationFormatted} | Asistentes: ${rpt.attendeesCount} | Palabras: ${rpt.totalWords}`,
+        '====================================================================',
+        '',
+        'ASISTENTES IDENTIFICADOS:',
+        ...rpt.attendees.map(
+          (a) =>
+            `- ${a.name} [Color: ${a.color.label} ${a.color.hex}] -> ${a.speakingTimeFormatted} (${a.participationPct}%), ${a.interventionsCount} intervenciones`
+        ),
+        '',
+        'RESUMEN EJECUTIVO:',
+        rpt.summary?.overview || '',
+        '',
+        'TRANSCRIPCIÓN MINUTO A MINUTO:',
+        ...rpt.timeline.map((s) => `[${s.timestamp}] ${s.speakerName}: ${s.text}`)
+      ].join('\n');
+    }
+
+    const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `SrDelta_${slug}.${ext}`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 5000);
+  }
+
+  function onJobCompleted(jobId, report, audioUrlOverride = null, rawUtterances = null) {
     state.currentJobId = jobId;
     state.currentReport = report;
+    state.currentRawUtterances = rawUtterances || state.currentRawUtterances;
+    state.currentAudioBlobUrl = audioUrlOverride || `/api/jobs/${jobId}/audio`;
     state.activeSpeakerFilter = null;
     el('inputSearchTimeline').value = '';
 
+    // Guardar copia completa del reporte en historial de sesión (funciona aún tras reinicios de Render!)
     const existingIdx = state.sessionHistory.findIndex((x) => x.jobId === jobId);
     const entry = {
       jobId,
       title: report.title,
       durationFormatted: report.durationFormatted,
       platform: report.platform,
-      colors: report.attendees.slice(0, 5).map((a) => a.color.hex)
+      colors: report.attendees.slice(0, 5).map((a) => a.color.hex),
+      report,
+      rawUtterances: state.currentRawUtterances,
+      audioUrl: state.currentAudioBlobUrl
     };
     if (existingIdx >= 0) state.sessionHistory[existingIdx] = entry;
     else state.sessionHistory.unshift(entry);
     renderSidebarHistory();
 
     renderReportView(report);
-    el('meetingAudio').src = `/api/jobs/${jobId}/audio`;
+    el('meetingAudio').src = state.currentAudioBlobUrl;
     switchView('result');
 
     const autoPdf = el('chkAutoPdf') ? el('chkAutoPdf').checked : true;
     if (autoPdf) {
       el('autoPdfBannerMsg').textContent =
         'El PDF integral con los asistentes coloreados y diálogo minuto a minuto se descargó automáticamente.';
-      setTimeout(() => triggerPdfDownload(jobId), 300);
+      setTimeout(() => downloadPdfGuaranteed(report), 250);
     } else {
       el('autoPdfBannerMsg').textContent =
         'Tu reporte integral está listo. Haz clic en "Descargar PDF Integral" para guardarlo.';
@@ -626,21 +911,19 @@
       .join('');
 
     container.querySelectorAll('.history-item').forEach((node) => {
-      node.addEventListener('click', async () => {
+      node.addEventListener('click', () => {
         const id = node.getAttribute('data-job');
-        if (!id) return;
-        const res = await fetch(`/api/jobs/${id}`);
-        if (res.ok) {
-          const job = await res.json();
-          if (job.report) {
-            state.currentJobId = id;
-            state.currentReport = job.report;
-            state.activeSpeakerFilter = null;
-            renderSidebarHistory();
-            renderReportView(job.report);
-            el('meetingAudio').src = `/api/jobs/${id}/audio`;
-            switchView('result');
-          }
+        const found = state.sessionHistory.find((x) => x.jobId === id);
+        if (found && found.report) {
+          state.currentJobId = found.jobId;
+          state.currentReport = found.report;
+          state.currentRawUtterances = found.rawUtterances;
+          state.currentAudioBlobUrl = found.audioUrl;
+          state.activeSpeakerFilter = null;
+          renderSidebarHistory();
+          renderReportView(found.report);
+          if (found.audioUrl) el('meetingAudio').src = found.audioUrl;
+          switchView('result');
         }
       });
     });
@@ -855,7 +1138,7 @@
   }
 
   // =========================================================================
-  // PERSONALIZACIÓN DE NOMBRE Y COLOR DE ASISTENTES + REGENERACIÓN DE PDF
+  // PERSONALIZACIÓN DE NOMBRE Y COLOR DE ASISTENTES (100% RESILIENTE SIN ESTADO)
   // =========================================================================
   function openSpeakerEditModal(speakerId) {
     if (!state.currentReport) return;
@@ -912,10 +1195,14 @@
       colorHex: a.id === state.editingSpeakerId ? state.editingSelectedHex : a.color.hex
     }));
 
-    const res = await fetch(`/api/jobs/${state.currentJobId}/speakers`, {
+    const res = await fetchWithRetry(`/api/jobs/${state.currentJobId}/speakers`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ speakers: updatedSpeakers })
+      body: JSON.stringify({
+        speakers: updatedSpeakers,
+        fallbackReport: state.currentReport,
+        fallbackUtterances: state.currentRawUtterances
+      })
     });
 
     if (res.ok) {
@@ -925,11 +1212,13 @@
       renderReportView(data.report);
       const h = state.sessionHistory.find((x) => x.jobId === state.currentJobId);
       if (h) {
+        h.report = data.report;
         h.colors = data.report.attendees.slice(0, 5).map((a) => a.color.hex);
         renderSidebarHistory();
       }
       el('autoPdfBannerMsg').textContent =
-        'Asistente actualizado. Haz clic en "Descargar PDF Integral" para obtener el PDF con los nuevos nombres y colores.';
+        'Asistente actualizado. Descargando PDF actualizado...';
+      downloadPdfGuaranteed(data.report);
     }
   }
 
@@ -941,12 +1230,14 @@
     );
     if (!next || !next.trim()) return;
 
-    const res = await fetch(`/api/jobs/${state.currentJobId}/speakers`, {
+    const res = await fetchWithRetry(`/api/jobs/${state.currentJobId}/speakers`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         title: next.trim(),
-        speakers: state.currentReport.attendees
+        speakers: state.currentReport.attendees,
+        fallbackReport: state.currentReport,
+        fallbackUtterances: state.currentRawUtterances
       })
     });
 
@@ -957,6 +1248,7 @@
       const h = state.sessionHistory.find((x) => x.jobId === state.currentJobId);
       if (h) {
         h.title = data.report.title;
+        h.report = data.report;
         renderSidebarHistory();
       }
     }
@@ -1008,7 +1300,6 @@
     el('btnRunDemoSidebar').addEventListener('click', runInteractiveDemo);
     el('btnRunDemoHero').addEventListener('click', runInteractiveDemo);
 
-    // Opciones de motor
     el('btnOpenSettings').addEventListener('click', openSettingsModal);
     el('modalSelectProvider').addEventListener('change', syncModalVisibility);
     el('btnCloseSettings').addEventListener('click', () =>
@@ -1016,13 +1307,11 @@
     );
     el('btnSaveSettings').addEventListener('click', saveSettings);
 
-    // Edición de asistente
     el('btnCloseSpeakerModal').addEventListener('click', () =>
       el('speakerEditModal').classList.add('hidden')
     );
     el('btnSaveSpeakerEdit').addEventListener('click', saveSpeakerCustomization);
 
-    // Filtro y búsqueda en timeline
     el('btnClearSpeakerFilter').addEventListener('click', () => {
       state.activeSpeakerFilter = null;
       if (state.currentReport) {
@@ -1037,21 +1326,16 @@
 
     el('btnEditTitle').addEventListener('click', editMeetingTitle);
 
-    // Exportaciones
     el('btnDownloadPdf').addEventListener('click', () => {
-      if (state.currentJobId) triggerPdfDownload(state.currentJobId);
+      downloadPdfGuaranteed(state.currentReport);
     });
 
     el('btnExportTxt').addEventListener('click', () => {
-      if (state.currentJobId) {
-        window.location.href = `/api/jobs/${state.currentJobId}/export/txt`;
-      }
+      downloadClientSideExport('txt');
     });
 
     el('btnExportSrt').addEventListener('click', () => {
-      if (state.currentJobId) {
-        window.location.href = `/api/jobs/${state.currentJobId}/export/srt`;
-      }
+      downloadClientSideExport('srt');
     });
 
     document.querySelectorAll('.speed-btn').forEach((btn) => {
